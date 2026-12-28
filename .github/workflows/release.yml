@@ -1,0 +1,146 @@
+# Follows CC Switch: puts the additions into every new version, tests it and releases it.
+# If anything fails, nothing is released and the installed app stays as it is.
+name: Release
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  push:
+    branches: [main]
+    paths: ["overlay/**", "apply.mjs"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      revision: ${{ steps.plan.outputs.revision }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          node --test test.mjs
+          upstream=$(gh release view --repo farion1231/cc-switch --json tagName --jq .tagName)
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+            | node release.mjs plan "$upstream" "$EVENT" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: plus
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: farion1231/cc-switch
+          ref: ${{ needs.plan.outputs.upstream }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install the interface libraries
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+      - name: Install the Rust version CC Switch names
+        working-directory: app/src-tauri
+        run: rustup toolchain install
+      - name: Put the additions in
+        env:
+          PUBKEY: ${{ vars.PLUS_PUBKEY }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          test -n "$PUBKEY"
+          node ../plus/apply.mjs . --revision "$REVISION" --repo "$GITHUB_REPOSITORY" --pubkey "$PUBKEY"
+      - name: Test the interface
+        run: |
+          pnpm exec tsc --noEmit
+          files=$(grep -rlE "ManagedAccountsGroup|ProviderCard|TrayPanel|AuthCenter|OAuthSection|ClaudeOfficialSection|ProviderList" tests --include=*.test.ts --include=*.test.tsx)
+          pnpm exec vitest run --workspace vitest.plus.workspace.ts --testTimeout=25000 tests/plus/plus.test.tsx $files
+      - name: Test the backend
+        run: |
+          mkdir -p dist && touch dist/index.html
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib plus::
+      - name: Build the installer
+        run: pnpm tauri build --config src-tauri/plus.conf.json --bundles msi
+      - name: Check and name the installer
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          mkdir out
+          cp src-tauri/target/release/bundle/msi/*.msi "out/CC-Switch-Plus-${TAG#v}.msi"
+          test "$(ls out | wc -l)" = 1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: installer
+          path: app/out/*.msi
+          if-no-files-found: error
+
+  # Runs none of the code built above, so that code never sees the signing key.
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v6
+        with:
+          name: installer
+          path: out
+      - name: Get the signing tool
+        run: npm install --no-save --ignore-scripts @tauri-apps/cli@2.12.4
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PLUS_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.PLUS_SIGNING_PASSWORD }}
+        run: node_modules/.bin/tauri signer sign out/*.msi
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          node release.mjs manifest "$TAG" "$VERSION" "$GITHUB_REPOSITORY" out/*.msi out/*.sig > out/latest.json
+          gh release create "$TAG" out/* --title "CC Switch Plus ${TAG#v}" \
+            --notes "CC Switch ${VERSION%%+*} with the Plus additions. Unofficial build."
+      - name: Note the version
+        # GitHub pauses scheduled runs in repositories without changes for 60 days.
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          echo "$VERSION" > last-release.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last-release.txt
+          git commit -m "Release $VERSION"
+          git push

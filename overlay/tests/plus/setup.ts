@@ -1,0 +1,20 @@
+import { http, HttpResponse } from "msw";
+import { beforeEach } from "vitest";
+import { server } from "../msw/server";
+
+// CC Switch's own tests fail on unknown commands. For them the additions have nothing to show.
+beforeEach(() => {
+  server.use(
+    http.post("http://tauri.local/plus_state", () =>
+      HttpResponse.json({
+        advice: [],
+        earlyResets: [],
+        codexQuotas: {},
+        claudeQuotas: {},
+      }),
+    ),
+    http.post("http://tauri.local/plus_free_profiles", () =>
+      HttpResponse.json([]),
+    ),
+  );
+});
