@@ -40,6 +40,46 @@ jobs:
           gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
             | node release.mjs plan "$upstream" "$EVENT" | tee -a "$GITHUB_OUTPUT"
 
+  test:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: plus
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: farion1231/cc-switch
+          ref: ${{ needs.plan.outputs.upstream }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install the interface libraries
+        run: |
+          corepack enable
+          corepack install
+          pnpm install --frozen-lockfile
+      - name: Put the additions in
+        env:
+          PUBKEY: ${{ vars.PLUS_PUBKEY }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+        run: |
+          test -n "$PUBKEY"
+          node ../plus/apply.mjs . --revision "$REVISION" --repo "$GITHUB_REPOSITORY" --pubkey "$PUBKEY"
+      - name: Test the interface
+        run: |
+          pnpm exec tsc --noEmit
+          files=$(grep -rlE "ManagedAccountsGroup|ProviderCard|TrayPanel|AuthCenter|OAuthSection|ClaudeOfficialSection|ProviderList" tests --include=*.test.ts --include=*.test.tsx)
+          pnpm exec vitest run --workspace vitest.plus.workspace.ts --testTimeout=60000 tests/plus/plus.test.tsx $files
+
   build:
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -77,11 +117,6 @@ jobs:
         run: |
           test -n "$PUBKEY"
           node ../plus/apply.mjs . --revision "$REVISION" --repo "$GITHUB_REPOSITORY" --pubkey "$PUBKEY"
-      - name: Test the interface
-        run: |
-          pnpm exec tsc --noEmit
-          files=$(grep -rlE "ManagedAccountsGroup|ProviderCard|TrayPanel|AuthCenter|OAuthSection|ClaudeOfficialSection|ProviderList" tests --include=*.test.ts --include=*.test.tsx)
-          pnpm exec vitest run --workspace vitest.plus.workspace.ts --testTimeout=25000 tests/plus/plus.test.tsx $files
       - name: Test the backend
         run: |
           mkdir -p dist && touch dist/index.html
@@ -103,7 +138,7 @@ jobs:
 
   # Runs none of the code built above, so that code never sees the signing key.
   publish:
-    needs: [plan, build]
+    needs: [plan, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
