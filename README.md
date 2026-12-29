@@ -4,13 +4,19 @@ Additions for [CC Switch](https://github.com/farion1231/cc-switch) (MIT), kept o
 
 ## What it adds
 
-- **Use now**: one badge on the account to work with next, on the Accounts page, on the provider card and in the tray panel. The week that would expire unused goes first. The five-hour window only says whether an account can be used now. When every account is used up, the first one back is named.
-- **Background limits**: accounts that are not in use are read one by one, about every 30 minutes. Only with two or more accounts of a service, and only while "Query quota automatically" is on.
+- **Use now**: one badge on the account to work with next, on the Accounts page, on the provider card and in the tray panel. Nothing to do: the account in use just says "In use".
+  1. Stay with the account in use while it has enough left for a task (15% of a five-hour window).
+  2. Then the one whose week ends first, because what is left there would be lost. A week that has not started goes last.
+  3. When all are used up, the one that is back first, with the time.
+- **Background limits**: all accounts are read one by one, about every 30 minutes, the one in use every 10. Only with two or more accounts of a service, and only while "Query quota automatically" is on.
+- **Announced resets**: the next and the last one, below the name of a service. "Next reset by Wed 9:00 AM", or that none is announced yet. "Last reset Tue 12:29 AM, seen on your accounts" as soon as your own accounts show it. The wording of the post is in the tooltip, the post and the source are one click away. A time comes from the post. If it only names a day, the end of that day counts. After a reset all accounts are read again at once.
 - **Free Claude profiles** in the Claude group, with their last limits and an Open button.
 - **The Antigravity account in use**, also when it was not added to CC Switch.
 - **Reset early**: a note for a day when a weekly limit came back before its time.
 
-It never switches accounts by itself, sends no prompts and changes no sign-ins. `plus.json` in the CC Switch folder holds account ids, percentages and times.
+It never switches accounts by itself, sends no prompts and changes no sign-ins. `plus.json` in the CC Switch folder holds CC Switch's account ids, percentages and times. For Antigravity the id contains the e-mail address.
+
+Announced resets come from [tokenusage.dev](https://tokenusage.dev/resets) (Codex), [tibosay.com](https://tibosay.com/) (Codex, also replies) and [claude-resets.com](https://claude-resets.com/) (all three services, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), asked every 15 minutes. The wording of a post comes from X's public embed service. The requests carry nothing about you or your accounts, and none are made while "Query quota automatically" is off.
 
 ## How it stays compatible
 

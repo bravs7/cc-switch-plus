@@ -5,11 +5,9 @@ import {
 } from "@/components/settings/auth/ManagedAccountsGroup";
 import { CardChipBadge } from "@/components/providers/ProviderCard";
 import { agyAuthStatusQuery } from "@/lib/query/subscription";
-import type { CardChip } from "@/components/providers/presentation";
 import { useContext, type ComponentProps } from "react";
 import {
-  adviceLabel,
-  adviceReason,
+  adviceChip,
   earlyResetLabel,
   usePlusState,
   type PlusState,
@@ -17,6 +15,7 @@ import {
 } from "./api";
 import { CurrentAgy } from "./CurrentAgy";
 import { FreeProfiles } from "./FreeProfiles";
+import { ResetLines } from "./ResetLine";
 
 export * from "@/components/settings/auth/ManagedAccountsGroup";
 
@@ -28,40 +27,53 @@ const SERVICES: Partial<Record<string, Service>> = {
   agy: "agy",
 };
 
-/** The account rows of the original, with "Use now" on the one to work with next. */
+/** The account rows of the original, with the advice and early resets. */
 function mark(
   rows: GroupAccountRow[],
   service: Service,
   state: PlusState | undefined,
 ) {
   const advice = state?.advice.find((item) => item.service === service);
-  const resets = state?.earlyResets.filter((item) => item.service === service);
   return rows.map((row) => {
-    const reset = resets?.find((item) => item.accountId === row.id);
-    const details = reset
-      ? [...row.details, earlyResetLabel(reset.at)]
-      : row.details;
-    if (advice?.accountId !== row.id) return { ...row, details };
-    const chip: CardChip = {
-      key: "plus",
-      label: adviceLabel(advice),
-      title: adviceReason(advice),
-      tone: advice.backAt === null ? "success" : "outline",
+    const mine = (item: { service: Service; accountId: string }) =>
+      item.service === service && item.accountId === row.id;
+    const reset = state?.earlyResets.find(mine);
+    return {
+      ...row,
+      details: reset
+        ? [...row.details, earlyResetLabel(reset.at)]
+        : row.details,
+      quota:
+        advice?.accountId === row.id ? (
+          <>
+            <CardChipBadge chip={adviceChip(advice)} />
+            {row.quota}
+          </>
+        ) : (
+          row.quota
+        ),
     };
-    const quota = (
-      <>
-        <CardChipBadge chip={chip} />
-        {row.quota}
-      </>
-    );
-    return { ...row, details, quota };
   });
 }
 
 function Extended({ service, ...props }: Props & { service: Service }) {
   const state = usePlusState();
+  const resets = state?.announced.filter((item) => item.service === service);
   return (
-    <Original {...props} accounts={mark(props.accounts, service, state)}>
+    <Original
+      {...props}
+      accounts={mark(props.accounts, service, state)}
+      subtitle={
+        resets?.length && props.accounts.length > 0 ? (
+          <>
+            {props.subtitle}
+            <ResetLines resets={resets} />
+          </>
+        ) : (
+          props.subtitle
+        )
+      }
+    >
       {service === "claude" && <FreeProfiles />}
       {props.children}
     </Original>

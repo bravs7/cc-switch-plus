@@ -1,5 +1,5 @@
 //! The last limits of every account, kept across restarts in `plus.json`.
-//! The file holds account ids, percentages and times. No names and no sign-ins.
+//! The file holds the ids CC Switch uses for accounts, percentages and times. No sign-ins.
 
 use std::collections::BTreeMap;
 
@@ -11,9 +11,9 @@ use crate::services::subscription::{
 };
 use crate::services::subscription_agy::{TIER_AGY_GEMINI_FIVE_HOUR, TIER_AGY_GEMINI_WEEKLY};
 
-const DAY: i64 = 86_400;
 /// A reading older than this is not used for advice: the account may have been used elsewhere.
 const USABLE: i64 = 3 * 3600;
+const WEEK: i64 = 7 * 24 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,11 +26,11 @@ pub enum Service {
 impl Service {
     pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Agy];
 
-    /// How much of the weekly limit one full five-hour window takes.
+    /// How much of the weekly limit one full five-hour window takes. Codex: measured.
     pub fn short_in_long(self) -> f64 {
         match self {
             Self::Claude => 0.12,
-            _ => 0.18,
+            _ => 0.16,
         }
     }
 
@@ -43,24 +43,19 @@ impl Service {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Saved {
-    left: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resets_at: Option<i64>,
-    span: i64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Reading {
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    short: Option<Saved>,
+    short: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    long: Option<Saved>,
+    long: Option<Window>,
     /// When the long limit was last seen full again before its announced end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub early_reset: Option<i64>,
+    /// When the week that is being used began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began: Option<i64>,
 }
 
 impl Reading {
@@ -68,30 +63,31 @@ impl Reading {
         if !quota.success {
             return None;
         }
-        let window = |names: &[(&str, i64)]| {
-            names.iter().find_map(|(name, span)| {
+        let window = |names: &[&str]| {
+            names.iter().find_map(|name| {
                 let tier = quota.tiers.iter().find(|t| t.name == *name)?;
                 let left = 100. - tier.utilization;
-                left.is_finite().then(|| Saved {
+                left.is_finite().then(|| Window {
                     left: left.clamp(0., 100.),
                     resets_at: tier.resets_at.as_deref().and_then(unix),
-                    span: *span,
                 })
             })
         };
+        let week = window(&[TIER_SEVEN_DAY, TIER_AGY_GEMINI_WEEKLY]);
         let reading = Self {
             at: quota.queried_at? / 1000,
-            short: window(&[
-                (TIER_FIVE_HOUR, 5 * 3600),
-                (TIER_AGY_GEMINI_FIVE_HOUR, 5 * 3600),
-            ]),
+            short: window(&[TIER_FIVE_HOUR, TIER_AGY_GEMINI_FIVE_HOUR]),
             long: window(&[
-                (TIER_SEVEN_DAY, 7 * DAY),
-                (TIER_AGY_GEMINI_WEEKLY, 7 * DAY),
-                (TIER_THIRTY_DAY, 30 * DAY),
-                (TIER_MONTHLY, 30 * DAY),
+                TIER_SEVEN_DAY,
+                TIER_AGY_GEMINI_WEEKLY,
+                TIER_THIRTY_DAY,
+                TIER_MONTHLY,
             ]),
             early_reset: None,
+            // Without any use the end only moves along with the clock.
+            began: week
+                .filter(|w| w.left < 100.)
+                .and_then(|w| Some(w.resets_at? - WEEK)),
         };
         (reading.short.is_some() || reading.long.is_some()).then_some(reading)
     }
@@ -109,6 +105,19 @@ pub struct Readings(BTreeMap<Service, BTreeMap<String, Reading>>);
 impl Readings {
     pub fn get(&self, service: Service, id: &str) -> Option<&Reading> {
         self.0.get(&service)?.get(id)
+    }
+
+    /// Times that speak for a reset of the whole service: an account was found full before its
+    /// time, or no account is left with a week from before. A single account shows nothing
+    /// by that: its week also begins anew on its own.
+    pub fn signs_of_reset(&self, service: Service) -> Vec<i64> {
+        let Some(accounts) = self.0.get(&service) else {
+            return vec![];
+        };
+        let began: Vec<_> = accounts.values().filter_map(|r| r.began).collect();
+        let first = began.iter().copied().min().filter(|_| began.len() > 1);
+        let early = accounts.values().filter_map(|r| r.early_reset).max();
+        first.into_iter().chain(early).collect()
     }
 
     /// Takes a reading over if it is newer. Returns whether anything changed.
@@ -133,12 +142,12 @@ impl Readings {
     }
 
     /// Drops accounts that are no longer signed in.
-    pub fn keep(&mut self, service: Service, ids: &[String]) -> bool {
+    pub fn keep(&mut self, service: Service, ids: &[&str]) -> bool {
         let Some(accounts) = self.0.get_mut(&service) else {
             return false;
         };
         let before = accounts.len();
-        accounts.retain(|id, _| ids.contains(id));
+        accounts.retain(|id, _| ids.contains(&id.as_str()));
         accounts.len() != before
     }
 
@@ -148,22 +157,16 @@ impl Readings {
         if service != Service::Agy && now - reading.at > USABLE {
             return None;
         }
-        let window = |saved: Saved| Window {
-            left: saved.left,
-            resets_at: saved.resets_at,
-            span: saved.span,
-        };
         Some(Candidate {
             id: id.to_string(),
-            short: reading.short.map(window),
-            long: reading.long.map(window),
+            short: reading.short,
+            long: reading.long,
         })
     }
 
-    /// Percent left and end of the long limit, as it is now.
-    pub fn long(&self, service: Service, id: &str, now: i64) -> Option<(f64, Option<i64>)> {
-        let window = self.candidate(service, id, now)?.long?.at(now);
-        Some((window.left, window.resets_at))
+    /// The long limit as it is now.
+    pub fn long(&self, service: Service, id: &str, now: i64) -> Option<Window> {
+        Some(self.get(service, id)?.long?.at(now))
     }
 }
 
@@ -223,7 +226,7 @@ mod tests {
         let mut all = Readings::default();
         assert!(all.put(Service::Codex, "a", reading(NOW, 40., NOW + 90_000)));
         assert!(!all.put(Service::Codex, "a", reading(NOW - 5, 10., NOW + 90_000)));
-        assert_eq!(all.long(Service::Codex, "a", NOW).unwrap().0, 60.);
+        assert_eq!(all.long(Service::Codex, "a", NOW).unwrap().left, 60.);
     }
 
     #[test]
@@ -241,6 +244,27 @@ mod tests {
         all.put(Service::Codex, "b", reading(NOW, 70., NOW + 100));
         all.put(Service::Codex, "b", reading(NOW + 200, 0., NOW + 700_000));
         assert_eq!(all.get(Service::Codex, "b").unwrap().early_reset, None);
+        assert!(all.signs_of_reset(Service::Codex).contains(&(NOW + 120)));
+        assert!(all.signs_of_reset(Service::Claude).is_empty());
+    }
+
+    /// As on 29 December 2026: every week began right after the reset.
+    #[test]
+    fn weeks_that_all_began_anew_speak_for_a_reset() {
+        let mut all = Readings::default();
+        let service = Service::Codex;
+        all.put(service, "a", reading(NOW, 16., NOW - 7200 + WEEK));
+        assert!(all.signs_of_reset(service).is_empty());
+        all.put(service, "b", reading(NOW, 31., NOW - 3600 + WEEK));
+        assert_eq!(all.signs_of_reset(service), [NOW - 7200]);
+        // Unused: its end only moves along.
+        all.put(service, "c", reading(NOW, 0., NOW + WEEK));
+        assert_eq!(all.signs_of_reset(service), [NOW - 7200]);
+        // A week from before stands against it.
+        all.put(service, "d", reading(NOW, 50., NOW + 9000));
+        assert_eq!(all.signs_of_reset(service), [NOW + 9000 - WEEK]);
+        let month = quota(NOW, &[(TIER_THIRTY_DAY, 16., NOW + 9000)]);
+        assert_eq!(Reading::from_quota(&month).unwrap().began, None);
     }
 
     #[test]
@@ -263,7 +287,7 @@ mod tests {
         let text = serde_json::to_string(&all).unwrap();
         let mut back: Readings = serde_json::from_str(&text).unwrap();
         assert_eq!(back, all);
-        assert!(back.keep(Service::Claude, &["a".into()]));
+        assert!(back.keep(Service::Claude, &["a"]));
         assert!(back.get(Service::Claude, "b").is_none());
     }
 }

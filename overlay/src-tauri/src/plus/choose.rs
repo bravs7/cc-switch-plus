@@ -1,33 +1,29 @@
 //! "Use now": which account of one service to work with next.
 //!
-//! The order has no scores to tune:
-//! 1. an account needs something left in every window,
-//! 2. enough for a block of work goes before enough for a short task,
-//! 3. among those, the weekly quota that would expire unused first, in coarse steps,
-//! 4. more left right now, then the id, so equal accounts never flicker.
+//! 1. Stay with the account in use while it has enough left for a task.
+//! 2. Then take the one whose week ends first, because what is left there would be lost.
+//!    A week that has not started yet does not run out, so it goes last.
+//! 3. When none has enough for a task, take the one with the most left.
+//! 4. When all are used up, name the one that is back first.
 //!
-//! The short window only says whether an account can be used now. It never makes
-//! an account urgent, because a new one starts with the next message anyway.
+//! Compared in a simulation with rankings by pace, latest start and most left: this order loses
+//! as little of the weekly limits and asks for about half as many switches.
 
-/// A block of work: a good part of one short window, in percent.
-const BLOCK: f64 = 40.;
+use serde::{Deserialize, Serialize};
+
+/// Enough for a task, in percent of a short window.
 const TASK: f64 = 15.;
-/// Accounts whose urgency differs by less than about this factor count as equal.
-const STEP: f64 = 4.;
-/// With less than this left, switching to the account is not worth it.
+/// With less than this left, an account counts as used up.
 const USEFUL: f64 = 1.;
-/// The account named last time stays until another one is better by this share.
-const KEEP: f64 = 0.8;
-const HOUR: i64 = 3600;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Window {
     /// Percent left.
     pub left: f64,
-    /// Unix seconds.
+    /// Unix seconds. Unknown while the window has not started.
+    #[serde(alias = "resets_at", skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,
-    /// Length in seconds.
-    pub span: i64,
 }
 
 impl Window {
@@ -37,7 +33,6 @@ impl Window {
             Some(end) if end <= now => Self {
                 left: 100.,
                 resets_at: None,
-                ..self
             },
             _ => self,
         }
@@ -51,203 +46,218 @@ pub struct Candidate {
     pub long: Option<Window>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Choice {
-    /// Work with this account.
-    Now(String),
-    /// Every account is used up. This one comes back first, at the given time.
-    Wait(String, i64),
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase", tag = "kind", content = "backAt")]
+pub enum Action {
+    /// It is in use already and has enough left.
+    Keep,
+    Use,
+    /// Every account is used up. This one is back first, at the given time.
+    Wait(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-struct Rank {
-    tier: u8,
-    urgency: f64,
-    run: f64,
-    /// Percent of the long window per hour that must be used to waste nothing.
-    pace: f64,
-}
-
-/// `short_in_long`: how much of the long window one full short window takes.
-fn rank(c: &Candidate, short_in_long: f64, now: i64) -> Option<Rank> {
-    let short = c.short.map(|w| w.at(now));
-    let long = c.long.map(|w| w.at(now)).or(short)?;
-    if long.left < USEFUL || short.is_some_and(|w| w.left < USEFUL) {
-        return None;
-    }
-    let run = (long.left / short_in_long)
-        .min(100.)
-        .min(short.map_or(100., |w| w.left));
-    let tier = match run {
-        r if r >= BLOCK => 2,
-        r if r >= TASK => 1,
-        _ => 0,
-    };
-    let ends_in = long.resets_at.map_or(long.span, |end| end - now).max(HOUR);
-    let pace = if tier == 2 {
-        long.left / (ends_in as f64 / HOUR as f64)
-    } else {
-        0.
-    };
-    let urgency = if tier == 2 {
-        pace.max(1e-6).log(STEP).floor()
-    } else {
-        0.
-    };
-    Some(Rank {
-        tier,
-        urgency,
-        run,
-        pace,
-    })
-}
-
-/// When an account that is used up can work again.
-fn back_at(c: &Candidate, now: i64) -> Option<i64> {
-    let mut back = None;
-    for window in [c.short, c.long].into_iter().flatten().map(|w| w.at(now)) {
-        if window.left < USEFUL {
-            back = back.max(Some(window.resets_at?));
+impl Candidate {
+    /// What can be used in one go, in percent of a short window. None when used up.
+    ///
+    /// `short_in_long`: how much of the long window one full short window takes.
+    fn ready(&self, short_in_long: f64, now: i64) -> Option<f64> {
+        let short = self.short.map(|w| w.at(now).left);
+        let long = self.long.map(|w| w.at(now).left);
+        if short.or(long).is_none() || short.into_iter().chain(long).any(|left| left < USEFUL) {
+            return None;
         }
+        let from_long = long.map_or(100., |left| left / short_in_long);
+        Some(from_long.min(short.unwrap_or(100.)).min(100.))
     }
-    back
+
+    fn week_ends(&self, now: i64) -> i64 {
+        self.long
+            .and_then(|w| w.at(now).resets_at)
+            .unwrap_or(i64::MAX)
+    }
+
+    /// When a used up account can work again.
+    fn back_at(&self, now: i64) -> Option<i64> {
+        let mut back = None;
+        for window in [self.short, self.long].into_iter().flatten() {
+            let window = window.at(now);
+            if window.left < USEFUL {
+                back = back.max(Some(window.resets_at?));
+            }
+        }
+        back
+    }
 }
 
-pub fn best(all: &[Candidate], held: Option<&str>, short_in_long: f64, now: i64) -> Option<Choice> {
-    let mut ranked: Vec<(Rank, &str)> = all
+/// `current`: the account in use. `named`: the one named last time, so the advice does not
+/// jump while the user has not followed it yet.
+pub fn best<'a>(
+    all: &'a [Candidate],
+    current: Option<&str>,
+    named: Option<&str>,
+    short_in_long: f64,
+    now: i64,
+) -> Option<(&'a str, Action)> {
+    let ready: Vec<(&Candidate, f64)> = all
         .iter()
-        .filter_map(|c| Some((rank(c, short_in_long, now)?, c.id.as_str())))
+        .filter_map(|c| Some((c, c.ready(short_in_long, now)?)))
         .collect();
-    ranked.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(b.1))
-    });
-    let Some(&(top, first)) = ranked.first() else {
+    let Some(most) = ready.iter().map(|(_, left)| *left).max_by(f64::total_cmp) else {
         return all
             .iter()
-            .filter_map(|c| Some((back_at(c, now)?, c.id.as_str())))
+            .filter_map(|c| Some((c.back_at(now)?, c.id.as_str())))
             .min()
-            .map(|(at, id)| Choice::Wait(id.to_string(), at));
+            .map(|(at, id)| (id, Action::Wait(at)));
     };
-    let keeps = |r: &Rank| {
-        r.tier == top.tier
-            && if r.tier == 2 {
-                r.urgency == top.urgency || r.pace >= top.pace * KEEP
-            } else {
-                r.run >= top.run * KEEP
-            }
+    // Below a task's worth, moving on only pays off for at least twice as much.
+    let enough = TASK.min(most / 2.);
+    let stays = [current, named]
+        .into_iter()
+        .flatten()
+        .find_map(|id| ready.iter().find(|(c, left)| c.id == id && *left >= enough));
+    let first = || {
+        ready
+            .iter()
+            .filter(|(_, left)| *left >= TASK.min(most))
+            .min_by(|(a, x), (b, y)| {
+                a.week_ends(now)
+                    .cmp(&b.week_ends(now))
+                    .then(y.total_cmp(x))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
     };
-    let id = ranked
-        .iter()
-        .find(|(r, id)| Some(*id) == held && keeps(r))
-        .map_or(first, |(_, id)| id);
-    Some(Choice::Now(id.to_string()))
+    let id = stays.or_else(first)?.0.id.as_str();
+    let action = if Some(id) == current {
+        Action::Keep
+    } else {
+        Action::Use
+    };
+    Some((id, action))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const NOW: i64 = 1_800_000_000;
-    const RATIO: f64 = 0.18;
+    const HOUR: i64 = 3600;
 
-    fn account(id: &str, short: Option<(f64, i64)>, long: Option<(f64, i64)>) -> Candidate {
-        let window = |span: i64| {
-            move |(left, hours): (f64, i64)| Window {
-                left,
-                resets_at: Some(NOW + hours * HOUR),
-                span,
-            }
-        };
-        Candidate {
-            id: id.into(),
-            short: short.map(window(5 * HOUR)),
-            long: long.map(window(168 * HOUR)),
+    fn window((left, hours): (f64, i64)) -> Window {
+        Window {
+            left,
+            // 0: not started
+            resets_at: (hours != 0).then_some(NOW + hours * HOUR),
         }
     }
-    fn pick(all: &[Candidate], held: Option<&str>) -> Option<Choice> {
-        best(all, held, RATIO, NOW)
+    fn account(id: &str, short: (f64, i64), long: (f64, i64)) -> Candidate {
+        Candidate {
+            id: id.into(),
+            short: Some(window(short)),
+            long: Some(window(long)),
+        }
     }
-    fn now(id: &str) -> Option<Choice> {
-        Some(Choice::Now(id.into()))
+    fn pick<'a>(
+        all: &'a [Candidate],
+        current: Option<&str>,
+        named: Option<&str>,
+    ) -> Option<(&'a str, Action)> {
+        best(all, current, named, 0.16, NOW)
     }
 
     #[test]
-    fn the_week_that_expires_first_wins_over_a_started_short_window() {
-        let all = [
-            account("later", Some((95., 1)), Some((95., 144))),
-            account("soon", Some((100., 5)), Some((60., 31))),
+    fn stays_while_there_is_enough_for_a_task() {
+        let mut all = [
+            account("current", (80., 4), (97., 167)),
+            account("full", (100., 0), (100., 0)),
+            account("ends-soon", (100., 0), (60., 31)),
         ];
-        assert_eq!(pick(&all, None), now("soon"));
+        let current = Some("current");
+        assert_eq!(pick(&all, current, None), Some(("current", Action::Keep)));
+        assert_eq!(
+            pick(&all, current, Some("full")),
+            Some(("current", Action::Keep))
+        );
+        all[0] = account("current", (14., 2), (90., 160));
+        assert_eq!(pick(&all, current, None), Some(("ends-soon", Action::Use)));
+        // The week can be the tighter limit: 2% of it is an eighth of a short window.
+        all[0] = account("current", (100., 0), (2., 160));
+        assert_eq!(pick(&all, current, None), Some(("ends-soon", Action::Use)));
     }
 
     #[test]
-    fn an_account_without_a_short_window_can_win() {
+    fn the_week_that_ends_first_goes_first_and_an_unstarted_one_last() {
         let all = [
-            account("both", Some((80., 3)), Some((90., 150))),
-            account("weekly", None, Some((70., 12))),
+            account("unstarted", (100., 0), (100., 0)),
+            account("later", (95., 1), (95., 144)),
+            account("soon", (40., 3), (60., 31)),
         ];
-        assert_eq!(pick(&all, None), now("weekly"));
+        assert_eq!(pick(&all, None, None), Some(("soon", Action::Use)));
+        assert_eq!(pick(&all[..2], None, None), Some(("later", Action::Use)));
+    }
+
+    #[test]
+    fn the_named_account_stays_until_the_advice_is_followed() {
+        let all = [
+            account("used-up", (0., 3), (50., 100)),
+            account("a", (90., 4), (60., 100)),
+            account("b", (92., 4), (61., 90)),
+        ];
+        let current = Some("used-up");
+        assert_eq!(pick(&all, current, None), Some(("b", Action::Use)));
+        assert_eq!(pick(&all, current, Some("a")), Some(("a", Action::Use)));
+        assert_eq!(pick(&all, Some("a"), Some("b")), Some(("a", Action::Keep)));
     }
 
     #[test]
     fn a_used_up_window_rules_an_account_out() {
         let all = [
-            account("short", Some((0., 2)), Some((80., 10))),
-            account("week", Some((100., 5)), Some((0., 10))),
-            account("free", Some((50., 2)), Some((30., 160))),
+            account("short", (0., 2), (80., 10)),
+            account("week", (100., 0), (0., 10)),
+            account("free", (50., 2), (30., 160)),
         ];
-        assert_eq!(pick(&all, None), now("free"));
+        assert_eq!(pick(&all, Some("short"), None), Some(("free", Action::Use)));
     }
 
     #[test]
     fn a_window_that_has_ended_counts_as_full() {
         let all = [
-            account("ended", Some((0., -1)), Some((60., 20))),
-            account("other", Some((90., 4)), Some((60., 160))),
+            account("ended", (0., -1), (60., 20)),
+            account("other", (90., 4), (60., 160)),
         ];
-        assert_eq!(pick(&all, None), now("ended"));
+        assert_eq!(pick(&all, None, None), Some(("ended", Action::Use)));
     }
 
     #[test]
-    fn enough_for_a_block_goes_before_an_urgent_rest() {
-        let all = [
-            account("rest", Some((10., 1)), Some((90., 5))),
-            account("block", Some((100., 5)), Some((90., 160))),
+    fn with_little_left_everywhere_only_a_clear_gain_is_worth_a_switch() {
+        let mut all = [
+            account("current", (6., 2), (50., 9)),
+            account("more", (10., 2), (50., 90)),
         ];
-        assert_eq!(pick(&all, None), now("block"));
-    }
-
-    #[test]
-    fn the_named_account_stays_until_another_is_clearly_better() {
-        let all = [
-            account("a", Some((90., 4)), Some((60., 100))),
-            account("b", Some((92., 4)), Some((61., 100))),
-        ];
-        assert_eq!(pick(&all, None), now("b"));
-        assert_eq!(pick(&all, Some("a")), now("a"));
-        let changed = [
-            account("a", Some((5., 4)), Some((60., 100))),
-            all[1].clone(),
-        ];
-        assert_eq!(pick(&changed, Some("a")), now("b"));
+        let current = Some("current");
+        assert_eq!(pick(&all, current, None), Some(("current", Action::Keep)));
+        all[0] = account("current", (4., 2), (50., 9));
+        assert_eq!(pick(&all, current, None), Some(("more", Action::Use)));
     }
 
     #[test]
     fn when_all_are_used_up_the_first_one_back_is_named() {
         let all = [
-            account("short", Some((0., 3)), Some((50., 90))),
-            account("both", Some((0., 1)), Some((0., 40))),
+            account("short", (0., 3), (50., 90)),
+            account("both", (0., 1), (0., 40)),
         ];
-        assert_eq!(
-            pick(&all, None),
-            Some(Choice::Wait("short".into(), NOW + 3 * HOUR))
-        );
+        let back = Action::Wait(NOW + 3 * HOUR);
+        assert_eq!(pick(&all, Some("both"), None), Some(("short", back)));
     }
 
     #[test]
-    fn no_data_gives_no_advice() {
-        assert_eq!(pick(&[], None), None);
-        assert_eq!(pick(&[account("a", None, None)], None), None);
+    fn one_window_is_enough_and_none_gives_no_advice() {
+        let only = |short, long| Candidate {
+            id: "a".into(),
+            short,
+            long,
+        };
+        let weekly = [only(None, Some(window((70., 12))))];
+        assert_eq!(pick(&weekly, None, None), Some(("a", Action::Use)));
+        assert_eq!(pick(&[only(None, None)], None, None), None);
+        assert_eq!(pick(&[], None, None), None);
     }
 }

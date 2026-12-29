@@ -1,43 +1,44 @@
 //! CC Switch Plus: additions that live beside the original code.
 //!
-//! `apply.mjs` connects this module with three lines in `lib.rs`. Everything here goes through
+//! `apply.mjs` connects this module at three places in `lib.rs`. Everything here goes through
 //! functions the app already has: accounts, limits and settings are asked for, never replaced.
 
+mod accounts;
+mod announced;
 mod choose;
 mod free_profiles;
 mod readings;
+mod refresh;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-use crate::app_config::AppType;
-use crate::commands::{AgyAccountState, ClaudeAccountState, CodexOAuthState};
 use crate::services::subscription::SubscriptionQuota;
-use crate::store::AppState;
 use crate::sync_utils::MutexExt;
-use choose::Choice;
+use accounts::{of, Account, Card, Cards};
+use announced::{Announced, Post};
+use choose::{Action, Window};
 use readings::{Reading, Readings, Service};
 
-/// Time between two reads of the same account that is not in use.
-const EVERY: i64 = 30 * 60;
-const RETRY: i64 = 5 * 60;
-/// Pause between two accounts, so they are never asked all at once.
-const GAP: Duration = Duration::from_secs(6);
-const IDLE: Duration = Duration::from_secs(60);
-const FIRST: Duration = Duration::from_secs(45);
+pub fn start(app: AppHandle) {
+    refresh::start(app.clone());
+    announced::start(app);
+}
+
 const EARLY_RESET_SHOWN: i64 = 24 * 3600;
 
 #[derive(Default)]
 struct Plus {
     readings: Readings,
     /// The account named last time, per service.
-    held: HashMap<Service, String>,
-    /// When an account may be asked again.
-    next_try: HashMap<(Service, String), i64>,
+    named: HashMap<Service, String>,
+    /// When an account was last asked, and how long to leave it alone after that.
+    asked: HashMap<(Service, String), (i64, i64)>,
+    /// Posts about resets, from the last days.
+    posts: Vec<Post>,
 }
 
 static PLUS: Mutex<Option<Plus>> = Mutex::new(None);
@@ -57,31 +58,17 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-struct Account {
-    service: Service,
-    id: String,
-    login: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderRef {
-    app: String,
-    id: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Advice {
     service: Service,
     account_id: String,
     login: String,
-    /// Set when every account is used up: this one is back first, at this time.
-    back_at: Option<i64>,
-    weekly_left: Option<f64>,
-    weekly_resets_at: Option<i64>,
+    #[serde(flatten)]
+    action: Action,
+    weekly: Option<Window>,
     /// Cards bound to the account, so one click on them switches to it.
-    providers: Vec<ProviderRef>,
+    cards: Vec<Card>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,72 +79,46 @@ pub struct EarlyReset {
     at: i64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Quota {
+    service: Service,
+    account_id: String,
+    quota: SubscriptionQuota,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlusState {
     advice: Vec<Advice>,
     early_resets: Vec<EarlyReset>,
+    /// Per service: the next reset, the last one, a saved one. Each only if there is one.
+    announced: Vec<Announced>,
     /// Latest answers read in the background, so the page shows what the advice is based on.
-    codex_quotas: HashMap<String, SubscriptionQuota>,
-    claude_quotas: HashMap<String, SubscriptionQuota>,
+    quotas: Vec<Quota>,
 }
 
-/// Accounts that can be used. One that needs a new sign-in is left out.
-async fn accounts(app: &AppHandle) -> Vec<Account> {
-    let mut all = Vec::new();
-    let mut add = |service, id, login| all.push(Account { service, id, login });
-    if let Some(state) = app.try_state::<CodexOAuthState>() {
-        for a in state.0.list_accounts().await {
-            if !a.reauth_required {
-                add(Service::Codex, a.id, a.login);
-            }
+/// Takes over what the app has read itself, forgets removed accounts and returns the answers.
+async fn absorb(app: &AppHandle, accounts: &[Account]) -> Vec<Quota> {
+    let mut quotas = Vec::new();
+    for account in accounts {
+        if let Some(quota) = accounts::quota(app, account).await {
+            quotas.push(Quota {
+                service: account.service,
+                account_id: account.id.clone(),
+                quota,
+            });
         }
-    }
-    if let Some(state) = app.try_state::<ClaudeAccountState>() {
-        for a in state.0.list().await {
-            if !a.requires_reauth {
-                let login = a.label();
-                add(Service::Claude, a.id, login);
-            }
-        }
-    }
-    if let Some(state) = app.try_state::<AgyAccountState>() {
-        for a in state.0.list().await {
-            if !a.requires_reauth {
-                let login = a.label();
-                add(Service::Agy, a.id, login);
-            }
-        }
-    }
-    all
-}
-
-/// Takes over what the app has read itself and forgets removed accounts.
-async fn absorb(app: &AppHandle, accounts: &[Account]) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let cache = &state.usage_cache;
-    let mut found = Vec::new();
-    for a in accounts {
-        let read = |q: &SubscriptionQuota| Reading::from_quota(q);
-        let reading = match a.service {
-            Service::Codex => cache.with_codex_oauth(&a.id, read).flatten(),
-            Service::Claude => cache.with_claude_account(&a.id, read).flatten(),
-            Service::Agy => match app.try_state::<AgyAccountState>() {
-                Some(agy) => agy.0.last_quota(&a.id).await.as_ref().and_then(read),
-                None => None,
-            },
-        };
-        found.extend(reading.map(|r| (a.service, a.id.as_str(), r)));
     }
     let changed = with(|plus| {
         let mut changed = false;
-        for (service, id, reading) in found {
-            changed |= plus.readings.put(service, id, reading);
+        for q in &quotas {
+            if let Some(reading) = Reading::from_quota(&q.quota) {
+                changed |= plus.readings.put(q.service, &q.account_id, reading);
+            }
         }
         for service in Service::ALL {
-            let ids: Vec<String> = of(accounts, service).map(|a| a.id.clone()).collect();
+            let ids: Vec<_> = of(accounts, service).map(|a| a.id.as_str()).collect();
             changed |= plus.readings.keep(service, &ids);
         }
         changed.then(|| plus.readings.clone())
@@ -167,10 +128,7 @@ async fn absorb(app: &AppHandle, accounts: &[Account]) {
             log::warn!("[Plus] readings not saved: {error}");
         }
     }
-}
-
-fn of(accounts: &[Account], service: Service) -> impl Iterator<Item = &Account> {
-    accounts.iter().filter(move |a| a.service == service)
+    quotas
 }
 
 /// The advice for one service. With a single account there is nothing to choose.
@@ -179,15 +137,13 @@ fn of(accounts: &[Account], service: Service) -> impl Iterator<Item = &Account> 
 fn advise(
     plus: &mut Plus,
     accounts: &[Account],
+    cards: &Cards,
     service: Service,
     automatic: bool,
     now: i64,
 ) -> Option<Advice> {
-    let ids: Vec<&Account> = of(accounts, service).collect();
-    if ids.len() < 2 {
-        return None;
-    }
-    let known: Vec<_> = ids
+    let accounts: Vec<&Account> = of(accounts, service).collect();
+    let known: Vec<_> = accounts
         .iter()
         .filter_map(|a| plus.readings.candidate(service, &a.id, now))
         .collect();
@@ -195,65 +151,50 @@ fn advise(
     // some of the accounts would only jump around.
     let filling = automatic
         && service != Service::Agy
-        && ids.iter().any(|a| {
+        && accounts.iter().any(|a| {
             plus.readings.get(service, &a.id).is_none()
-                && !plus.next_try.contains_key(&(service, a.id.clone()))
+                && !plus.asked.contains_key(&(service, a.id.clone()))
         });
     if known.len() < 2 || filling {
         return None;
     }
-    let held = plus.held.get(&service).map(String::as_str);
-    let (id, back_at) = match choose::best(&known, held, service.short_in_long(), now)? {
-        Choice::Now(id) => (id, None),
-        Choice::Wait(id, at) => (id, Some(at)),
-    };
-    plus.held.insert(service, id.clone());
-    let weekly = plus.readings.long(service, &id, now);
+    let (id, action) = choose::best(
+        &known,
+        cards.current(service),
+        plus.named.get(&service).map(String::as_str),
+        service.short_in_long(),
+        now,
+    )?;
+    plus.named.insert(service, id.to_string());
     Some(Advice {
         service,
-        login: ids.iter().find(|a| a.id == id)?.login.clone(),
-        back_at,
-        weekly_left: weekly.map(|w| w.0),
-        weekly_resets_at: weekly.and_then(|w| w.1),
-        providers: Vec::new(),
-        account_id: id,
+        account_id: id.to_string(),
+        login: accounts.iter().find(|a| a.id == id)?.login.clone(),
+        action,
+        weekly: plus.readings.long(service, id, now),
+        cards: cards.of(service, id),
     })
-}
-
-fn bound_providers(state: &AppState, advice: &mut Advice) {
-    let app = match advice.service {
-        Service::Codex => AppType::Codex,
-        Service::Claude => AppType::Claude,
-        Service::Agy => AppType::Agy,
-    };
-    let Ok(rows) = state.db.get_provider_rows(&app) else {
-        return;
-    };
-    let wanted = Some(advice.account_id.as_str());
-    for (id, provider) in &rows.readable {
-        let bound = provider
-            .meta
-            .as_ref()
-            .and_then(|m| m.managed_account_id_for(advice.service.auth_provider()));
-        if bound.as_deref().map(str::trim) == wanted {
-            advice.providers.push(ProviderRef {
-                app: app.as_str().to_string(),
-                id: id.clone(),
-            });
-        }
-    }
 }
 
 #[tauri::command]
 pub async fn plus_state(app: AppHandle) -> Result<PlusState, String> {
-    let accounts = accounts(&app).await;
-    absorb(&app, &accounts).await;
-    let now = now();
+    let accounts = accounts::list(&app).await;
+    let quotas = absorb(&app, &accounts).await;
+    let cards = Cards::load(&app).await;
     let automatic = !crate::settings::get_settings().official_quota_manual_only;
-    let mut result = with(|plus| PlusState {
+    let now = now();
+    Ok(with(|plus| PlusState {
+        announced: Service::ALL
+            .into_iter()
+            .filter(|service| of(&accounts, *service).next().is_some())
+            .flat_map(|service| {
+                let seen = plus.readings.signs_of_reset(service);
+                announced::shown(&plus.posts, service, &seen, now)
+            })
+            .collect(),
         advice: Service::ALL
             .into_iter()
-            .filter_map(|s| advise(plus, &accounts, s, automatic, now))
+            .filter_map(|s| advise(plus, &accounts, &cards, s, automatic, now))
             .collect(),
         early_resets: accounts
             .iter()
@@ -266,34 +207,8 @@ pub async fn plus_state(app: AppHandle) -> Result<PlusState, String> {
                 })
             })
             .collect(),
-        ..Default::default()
-    });
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        for advice in &mut result.advice {
-            bound_providers(&state, advice);
-        }
-        for a in &accounts {
-            let good = |q: &SubscriptionQuota| q.success.then(|| q.clone());
-            let cache = &state.usage_cache;
-            match a.service {
-                Service::Codex => {
-                    if let Some(q) = cache.with_codex_oauth(&a.id, good).flatten() {
-                        result.codex_quotas.insert(a.id.clone(), q);
-                    }
-                }
-                Service::Claude => {
-                    if let Some(q) = cache.with_claude_account(&a.id, good).flatten() {
-                        result.claude_quotas.insert(a.id.clone(), q);
-                    }
-                }
-                Service::Agy => {}
-            }
-        }
-        result
-    })
-    .await
-    .map_err(|error| error.to_string())
+        quotas,
+    }))
 }
 
 #[tauri::command]
@@ -310,149 +225,102 @@ pub async fn plus_open_free_profile(number: u32) -> Result<(), String> {
         .map_err(|error| error.to_string())?
 }
 
-/// The next account whose limits are due. Antigravity is left to the app: only the account
-/// in use can be read, and that starts its command-line tool.
-fn due<'a>(plus: &Plus, accounts: &'a [Account], now: i64) -> Option<&'a Account> {
-    accounts
-        .iter()
-        .filter(|a| a.service != Service::Agy)
-        // One account needs no advice, and its own card already reads it.
-        .filter(|a| of(accounts, a.service).nth(1).is_some())
-        .filter(|a| {
-            let read = plus.readings.get(a.service, &a.id).map_or(0, |r| r.at);
-            let next = plus.next_try.get(&(a.service, a.id.clone())).copied();
-            now >= next.unwrap_or(0) && now - read >= EVERY
-        })
-        .min_by_key(|a| plus.readings.get(a.service, &a.id).map_or(0, |r| r.at))
-}
-
-/// Reads one due account. Returns whether there was one.
-async fn refresh_one(app: &AppHandle) -> bool {
-    // "Query quota automatically" is off: nothing is asked without a click.
-    if crate::settings::get_settings().official_quota_manual_only {
-        return false;
-    }
-    let accounts = accounts(app).await;
-    absorb(app, &accounts).await;
-    let now = now();
-    let Some((service, id)) =
-        with(|plus| due(plus, &accounts, now).map(|a| (a.service, a.id.clone())))
-    else {
-        return false;
-    };
-    let answered = match service {
-        Service::Codex => crate::commands::get_codex_oauth_quota(
-            app.clone(),
-            app.state(),
-            Some(id.clone()),
-            app.state(),
-        )
-        .await
-        .is_ok(),
-        Service::Claude => {
-            crate::commands::get_claude_account_quota(app.clone(), app.state(), id.clone())
-                .await
-                .is_ok()
-        }
-        Service::Agy => true,
-    };
-    let wait = if answered { EVERY } else { RETRY };
-    with(|plus| plus.next_try.insert((service, id), now + wait));
-    absorb(app, &accounts).await;
-    true
-}
-
-pub fn start(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(FIRST).await;
-        loop {
-            let pause = if refresh_one(&app).await { GAP } else { IDLE };
-            tokio::time::sleep(pause).await;
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    const NOW: i64 = 1_800_000_000;
+    pub const NOW: i64 = 1_800_000_000;
 
-    fn account(service: Service, id: &str) -> Account {
+    pub fn account(service: Service, id: &str) -> Account {
         Account {
             service,
             id: id.into(),
             login: format!("{id}@example.test"),
         }
     }
-    fn read(used: f64, hours: i64, at: i64) -> Reading {
+    /// A weekly limit that is used by `used` percent and ends in `hours`.
+    pub fn read(used: f64, hours: i64, at: i64) -> Reading {
         serde_json::from_value(serde_json::json!({
             "at": at,
-            "long": {"left": 100. - used, "resets_at": NOW + hours * 3600, "span": 604_800},
+            "long": {"left": 100. - used, "resetsAt": NOW + hours * 3600},
         }))
         .unwrap()
     }
-
-    #[test]
-    fn names_the_account_whose_week_ends_first() {
-        let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
-        let mut plus = Plus::default();
-        plus.readings.put(Service::Codex, "a", read(5., 144, NOW));
-        assert_eq!(
-            advise(&mut plus, &accounts, Service::Codex, true, NOW),
-            None
-        );
-        plus.readings.put(Service::Codex, "b", read(40., 31, NOW));
-        let advice = advise(&mut plus, &accounts, Service::Codex, true, NOW).unwrap();
-        assert_eq!(advice.login, "b@example.test");
-        assert_eq!(advice.weekly_left, Some(60.));
-        assert_eq!(advice.back_at, None);
+    fn codex(plus: &mut Plus, accounts: &[Account], cards: &Cards) -> Option<Advice> {
+        advise(plus, accounts, cards, Service::Codex, true, NOW)
     }
 
     #[test]
-    fn a_single_account_gets_no_advice_and_no_extra_reads() {
+    fn waits_for_all_accounts_then_names_the_week_that_ends_first() {
+        let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
+        let (mut plus, none) = (Plus::default(), Cards::default());
+        plus.readings.put(Service::Codex, "a", read(5., 144, NOW));
+        assert_eq!(codex(&mut plus, &accounts, &none), None);
+        plus.readings.put(Service::Codex, "b", read(40., 31, NOW));
+        let advice = codex(&mut plus, &accounts, &none).unwrap();
+        assert_eq!(advice.login, "b@example.test");
+        assert_eq!(advice.action, Action::Use);
+        assert_eq!(advice.weekly.unwrap().left, 60.);
+    }
+
+    #[test]
+    fn an_account_that_cannot_be_read_does_not_hold_up_the_advice() {
+        let accounts = ["a", "b", "c"].map(|id| account(Service::Codex, id));
+        let (mut plus, none) = (Plus::default(), Cards::default());
+        plus.readings.put(Service::Codex, "a", read(5., 144, NOW));
+        plus.readings.put(Service::Codex, "b", read(40., 31, NOW));
+        assert_eq!(codex(&mut plus, &accounts, &none), None);
+        plus.asked.insert((Service::Codex, "c".into()), (NOW, 9));
+        assert!(codex(&mut plus, &accounts, &none).is_some());
+    }
+
+    #[test]
+    fn keeps_the_account_in_use_and_names_its_cards() {
+        let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
+        let mut plus = Plus::default();
+        plus.readings.put(Service::Codex, "a", read(3., 167, NOW));
+        plus.readings.put(Service::Codex, "b", read(0., 168, NOW));
+        let cards = Cards::in_use(Service::Codex, "a");
+        let advice = codex(&mut plus, &accounts, &cards).unwrap();
+        assert_eq!(advice.action, Action::Keep);
+        assert_eq!(advice.cards.len(), 1);
+    }
+
+    #[test]
+    fn a_single_account_gets_no_advice() {
         let accounts = [account(Service::Claude, "a")];
         let mut plus = Plus::default();
         plus.readings.put(Service::Claude, "a", read(5., 144, NOW));
-        assert_eq!(
-            advise(&mut plus, &accounts, Service::Claude, true, NOW),
-            None
-        );
-        assert!(due(&Plus::default(), &accounts, NOW).is_none());
+        let cards = Cards::default();
+        let advice = advise(&mut plus, &accounts, &cards, Service::Claude, true, NOW);
+        assert_eq!(advice, None);
     }
 
+    /// The interface reads these names.
     #[test]
-    fn waits_for_all_accounts_after_the_first_start() {
-        let accounts = ["a", "b", "c"].map(|id| account(Service::Codex, id));
-        let mut plus = Plus::default();
-        plus.readings.put(Service::Codex, "a", read(5., 144, NOW));
-        plus.readings.put(Service::Codex, "b", read(5., 100, NOW));
+    fn advice_has_the_shape_the_interface_expects() {
+        let advice = |action| {
+            serde_json::to_value(Advice {
+                service: Service::Codex,
+                account_id: "a".into(),
+                login: "a@example.test".into(),
+                action,
+                weekly: Some(Window {
+                    left: 60.,
+                    resets_at: Some(9),
+                }),
+                cards: vec![],
+            })
+            .unwrap()
+        };
         assert_eq!(
-            advise(&mut plus, &accounts, Service::Codex, true, NOW),
-            None
+            advice(Action::Wait(5)),
+            serde_json::json!({
+                "service": "codex", "accountId": "a", "login": "a@example.test",
+                "kind": "wait", "backAt": 5,
+                "weekly": {"left": 60., "resetsAt": 9}, "cards": [],
+            })
         );
-        // The third one was asked but did not answer: no reason to wait longer.
-        plus.next_try.insert((Service::Codex, "c".into()), NOW);
-        assert!(advise(&mut plus, &accounts, Service::Codex, true, NOW).is_some());
-    }
-
-    #[test]
-    fn asks_the_oldest_account_and_leaves_antigravity_alone() {
-        let accounts = [
-            account(Service::Agy, "g1"),
-            account(Service::Agy, "g2"),
-            account(Service::Codex, "a"),
-            account(Service::Codex, "b"),
-        ];
-        let mut plus = Plus::default();
-        plus.readings
-            .put(Service::Codex, "a", read(5., 9, NOW - 2000));
-        plus.readings
-            .put(Service::Codex, "b", read(5., 9, NOW - 4000));
-        assert_eq!(due(&plus, &accounts, NOW).unwrap().id, "b");
-        plus.next_try.insert((Service::Codex, "b".into()), NOW + 9);
-        assert_eq!(due(&plus, &accounts, NOW).unwrap().id, "a");
-        plus.readings
-            .put(Service::Codex, "a", read(5., 9, NOW - 100));
-        assert!(due(&plus, &accounts, NOW).is_none());
+        assert_eq!(advice(Action::Keep)["kind"], "keep");
+        assert_eq!(advice(Action::Use)["kind"], "use");
     }
 }

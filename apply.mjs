@@ -2,7 +2,7 @@
 // Puts CC Switch Plus into a clean checkout of CC Switch.
 //   node apply.mjs <checkout> [--revision n] [--repo owner/name --pubkey text]
 //
-// Files are only added. The single changed file is src-tauri/src/lib.rs, by three lines. When
+// Files are only added. The single changed file is src-tauri/src/lib.rs, by five lines. When
 // a place for one of them is missing or not unique, nothing is written and the exit code is 1.
 import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";

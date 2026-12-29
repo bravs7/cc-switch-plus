@@ -4,6 +4,7 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import type { CardChip } from "@/components/providers/presentation";
 import type { AppId } from "@/lib/api/types";
 import type { SubscriptionQuota } from "@/types/subscription";
 
@@ -13,19 +14,44 @@ export interface Advice {
   service: Service;
   accountId: string;
   login: string;
-  /** Unix seconds. Set when every account is used up and this one is back first. */
-  backAt: number | null;
-  weeklyLeft: number | null;
-  weeklyResetsAt: number | null;
-  /** Cards bound to the account */
-  providers: { app: AppId; id: string }[];
+  /** keep: in use with enough left. wait: all are used up and this one is back first. */
+  kind: "keep" | "use" | "wait";
+  /** Unix seconds, only for "wait" */
+  backAt?: number;
+  weekly: { left: number; resetsAt?: number } | null;
+  /** Provider cards bound to the account */
+  cards: { app: AppId; id: string }[];
+}
+
+/** Where the announcements come from, with the page to credit. */
+export const SOURCES = {
+  "tokenusage.dev": "https://tokenusage.dev/resets",
+  "tibosay.com": "https://tibosay.com/",
+  "claude-resets.com": "https://claude-resets.com/",
+};
+
+export interface AnnouncedReset {
+  service: Service;
+  /**
+   * expected: the next one, there by `at`. The others are about the last one.
+   * due: should have been there, but no account shows it. announced: was there
+   * around `at` according to its post. arrived: seen on the accounts.
+   * saved: to be used when wanted, until `at`.
+   */
+  kind: "expected" | "due" | "announced" | "arrived" | "saved";
+  at?: number;
+  url: string;
+  /** Wording of the post */
+  text: string;
+  source: keyof typeof SOURCES;
 }
 
 export interface PlusState {
   advice: Advice[];
   earlyResets: { service: Service; accountId: string; at: number }[];
-  codexQuotas: Record<string, SubscriptionQuota>;
-  claudeQuotas: Record<string, SubscriptionQuota>;
+  /** Per service: the next one, the last one, a saved one. Each only if there is one. */
+  announced: AnnouncedReset[];
+  quotas: { service: Service; accountId: string; quota: SubscriptionQuota }[];
 }
 
 export interface FreeProfile {
@@ -43,20 +69,20 @@ export const plusApi = {
     invoke<void>("plus_open_free_profile", { number }),
 };
 
+/** The names CC Switch keeps the limits under. Antigravity reads its own. */
+const PROVIDERS: Partial<Record<Service, string>> = {
+  codex: "codex_oauth",
+  claude: "claude_official",
+};
+
 /** Limits read in the background replace older ones on the page. They never start a request. */
-function share(client: QueryClient, state: PlusState) {
-  const all = [
-    ["codex_oauth", state.codexQuotas],
-    ["claude_official", state.claudeQuotas],
-  ] as const;
-  for (const [provider, quotas] of all) {
-    for (const [id, quota] of Object.entries(quotas)) {
-      const key = [provider, "quota", id];
-      const shown = client.getQueryData<SubscriptionQuota>(key);
-      const at = quota.queriedAt ?? 0;
-      if (shown && at > (shown.queriedAt ?? 0)) {
-        client.setQueryData(key, { ...shown, ...quota }, { updatedAt: at });
-      }
+function share(client: QueryClient, { quotas }: PlusState) {
+  for (const { service, accountId, quota } of quotas) {
+    const key = [PROVIDERS[service], "quota", accountId];
+    const shown = client.getQueryData<SubscriptionQuota>(key);
+    const at = quota.queriedAt ?? 0;
+    if (shown && at > (shown.queriedAt ?? 0)) {
+      client.setQueryData(key, { ...shown, ...quota }, { updatedAt: at });
     }
   }
 }
@@ -76,29 +102,65 @@ export function usePlusState() {
   }).data;
 }
 
-const clock = (seconds: number) =>
+export const clock = (seconds: number) =>
   new Date(seconds * 1000).toLocaleString("en-US", {
     weekday: "short",
     hour: "numeric",
     minute: "2-digit",
   });
 
-export function adviceLabel(advice: Advice) {
-  return advice.backAt === null
-    ? "Use now"
-    : `Next · back ${clock(advice.backAt)}`;
+function week({ weekly }: Advice) {
+  if (!weekly) return "";
+  const left = ` ${Math.floor(weekly.left)}% of the week left`;
+  return weekly.resetsAt === undefined
+    ? `${left}.`
+    : `${left}, until ${clock(weekly.resetsAt)}.`;
 }
 
-/** Why this account, in one line. */
-export function adviceReason(advice: Advice) {
-  if (advice.backAt !== null) {
-    return "Every account is used up. This one is back first.";
+/** The one badge of the additions, the same everywhere. */
+export function adviceChip(advice: Advice): CardChip {
+  const key = "plus";
+  switch (advice.kind) {
+    case "use":
+      return {
+        key,
+        label: "Use now",
+        title: `Best account to go on with.${week(advice)}`,
+        tone: "success",
+      };
+    case "keep":
+      return {
+        key,
+        label: "In use",
+        title: `Enough left, no need to switch.${week(advice)}`,
+        tone: "outline",
+      };
+    case "wait":
+      return {
+        key,
+        label: `Back first · ${clock(advice.backAt ?? 0)}`,
+        title: "Every account is used up. This one is back first.",
+        tone: "outline",
+      };
   }
-  if (advice.weeklyLeft === null) return "Ready to use.";
-  const left = `${Math.floor(advice.weeklyLeft)}% left this week`;
-  return advice.weeklyResetsAt === null
-    ? left
-    : `${left}, resets ${clock(advice.weeklyResetsAt)}. Use it before the others.`;
+}
+
+export function resetLabel({ kind, at }: AnnouncedReset) {
+  const time = at === undefined ? "" : clock(at);
+  switch (kind) {
+    case "expected":
+      return `Next reset by ${time}`;
+    case "due":
+      return `Last reset was due ${time}, not seen on your accounts yet`;
+    case "announced":
+      return `Last reset around ${time}`;
+    case "arrived":
+      return `Last reset ${time}, seen on your accounts`;
+    case "saved":
+      return time
+        ? `Saved reset announced, use it by ${time}`
+        : "Saved reset announced";
+  }
 }
 
 export const earlyResetLabel = (at: number) => `Reset early ${clock(at)}`;

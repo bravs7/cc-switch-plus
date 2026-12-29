@@ -13,8 +13,8 @@ beforeEach(() => {
       HttpResponse.json({
         advice: [],
         earlyResets: [],
-        codexQuotas: {},
-        claudeQuotas: {},
+        announced: [],
+        quotas: [],
       }),
     ),
     http.post("http://tauri.local/plus_free_profiles", () =>
