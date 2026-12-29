@@ -30,27 +30,38 @@ export const SOURCES = {
   "claude-resets.com": "https://claude-resets.com/",
 };
 
-export interface AnnouncedReset {
-  service: Service;
-  /**
-   * expected: the next one, there by `at`. The others are about the last one.
-   * due: should have been there, but no account shows it. announced: was there
-   * around `at` according to its post. arrived: seen on the accounts.
-   * saved: to be used when wanted, until `at`.
-   */
-  kind: "expected" | "due" | "announced" | "arrived" | "saved";
-  at?: number;
+/** A public post. */
+export interface Notice {
+  /** Unix seconds */
+  at: number | null;
   url: string;
   /** Wording of the post */
   text: string;
   source: keyof typeof SOURCES;
 }
 
+export interface News {
+  service: Service;
+  /** The lists have answered lately, so nothing found means nothing announced. */
+  checked: boolean;
+  /** More usage than usual, "Up to 2x", until `at` */
+  more: (Notice & { amount: string }) | null;
+  /** The next reset, there by `at`. Overdue: no account has shown it yet. */
+  next: (Notice & { overdue: boolean }) | null;
+  /**
+   * arrived: seen on the accounts. around: according to its post.
+   * expired: a saved one that can no longer be used.
+   */
+  last: (Notice & { state: "arrived" | "around" | "expired" }) | null;
+  /** A new saved reset, to be used by `at` if that is known */
+  saved: Notice | null;
+}
+
 export interface PlusState {
   advice: Advice[];
   earlyResets: { service: Service; accountId: string; at: number }[];
-  /** Per service: the next one, the last one, a saved one. Each only if there is one. */
-  announced: AnnouncedReset[];
+  /** One entry per service with accounts. None while limits are only read by hand. */
+  news: News[];
   quotas: { service: Service; accountId: string; quota: SubscriptionQuota }[];
 }
 
@@ -87,7 +98,8 @@ function share(client: QueryClient, { quotas }: PlusState) {
   }
 }
 
-export function usePlusState() {
+/** `select`: the part a component shows, so it is only drawn again when that changes. */
+export function usePlusState<T = PlusState>(select?: (state: PlusState) => T) {
   const client = useQueryClient();
   return useQuery({
     queryKey: ["plus", "state"],
@@ -96,25 +108,28 @@ export function usePlusState() {
       share(client, state);
       return state;
     },
-    staleTime: 15_000,
+    select,
+    staleTime: 5_000,
     refetchInterval: 20_000,
     retry: false,
   }).data;
 }
 
-export const clock = (seconds: number) =>
-  new Date(seconds * 1000).toLocaleString("en-US", {
-    weekday: "short",
+/** A weekday says nothing about a time that is a week away. */
+export function when(seconds: number) {
+  const near = Math.abs(seconds * 1000 - Date.now()) < 6 * 86_400_000;
+  return new Date(seconds * 1000).toLocaleString("en-US", {
+    ...(near ? { weekday: "short" } : { month: "short", day: "numeric" }),
     hour: "numeric",
     minute: "2-digit",
   });
+}
 
-function week({ weekly }: Advice) {
+function left({ weekly }: Advice) {
   if (!weekly) return "";
-  const left = ` ${Math.floor(weekly.left)}% of the week left`;
-  return weekly.resetsAt === undefined
-    ? `${left}.`
-    : `${left}, until ${clock(weekly.resetsAt)}.`;
+  const end =
+    weekly.resetsAt === undefined ? "" : ` until ${when(weekly.resetsAt)}`;
+  return ` ${Math.round(weekly.left)}% left${end}.`;
 }
 
 /** The one badge of the additions, the same everywhere. */
@@ -125,42 +140,22 @@ export function adviceChip(advice: Advice): CardChip {
       return {
         key,
         label: "Use now",
-        title: `Best account to go on with.${week(advice)}`,
+        title: `Best account to use next.${left(advice)}`,
         tone: "success",
       };
     case "keep":
       return {
         key,
         label: "In use",
-        title: `Enough left, no need to switch.${week(advice)}`,
+        title: `Enough left, no need to switch.${left(advice)}`,
         tone: "outline",
       };
     case "wait":
       return {
         key,
-        label: `Back first · ${clock(advice.backAt ?? 0)}`,
+        label: `Back first · ${when(advice.backAt ?? 0)}`,
         title: "Every account is used up. This one is back first.",
         tone: "outline",
       };
   }
 }
-
-export function resetLabel({ kind, at }: AnnouncedReset) {
-  const time = at === undefined ? "" : clock(at);
-  switch (kind) {
-    case "expected":
-      return `Next reset by ${time}`;
-    case "due":
-      return `Last reset was due ${time}, not seen on your accounts yet`;
-    case "announced":
-      return `Last reset around ${time}`;
-    case "arrived":
-      return `Last reset ${time}, seen on your accounts`;
-    case "saved":
-      return time
-        ? `Saved reset announced, use it by ${time}`
-        : "Saved reset announced";
-  }
-}
-
-export const earlyResetLabel = (at: number) => `Reset early ${clock(at)}`;

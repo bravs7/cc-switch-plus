@@ -7,18 +7,19 @@ import { ExtraRow } from "./ExtraRow";
 
 /** The portable Claude desktop profiles with Free accounts, below the Claude accounts. */
 export function FreeProfiles() {
-  const { data, isFetching, refetch } = useQuery({
+  const { data, refetch } = useQuery({
     queryKey: ["plus", "free_profiles"],
     queryFn: plusApi.freeProfiles,
-    refetchInterval: 10_000,
+    refetchInterval: 30_000,
     retry: false,
   });
+  const refresh = useMutation({ mutationFn: () => refetch() });
   return data?.map((profile) => (
     <Row
       key={profile.number}
       profile={profile}
-      loading={isFetching && !data}
-      onRefresh={() => void refetch()}
+      loading={refresh.isPending}
+      onRefresh={() => refresh.mutate()}
     />
   ));
 }
@@ -39,10 +40,12 @@ function Row({
       toast.error(extractErrorMessage(error) || String(error));
     },
   });
+  const login = profile.login ?? `Profile ${profile.number}`;
+  const action = profile.running ? "Show" : "Open";
   const status = profile.problem ?? (profile.running ? "Open" : "Closed");
   return (
     <ExtraRow
-      login={profile.login ?? `Profile ${profile.number}`}
+      login={login}
       badge="Free"
       details={`Desktop profile ${profile.number} · ${status}`}
       quota={profile.quota}
@@ -54,10 +57,11 @@ function Row({
           type="button"
           variant="neutral"
           size="compact"
+          aria-label={`${action} ${login}`}
           disabled={Boolean(profile.problem) || open.isPending}
           onClick={() => open.mutate()}
         >
-          {profile.running ? "Show" : "Open"}
+          {action}
         </Button>
       }
     />

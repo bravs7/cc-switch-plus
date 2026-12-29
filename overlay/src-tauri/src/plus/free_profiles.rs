@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
+use crate::live::engine::sha256_hex;
 use crate::services::subscription::{
     CredentialStatus, QuotaTier, SubscriptionQuota, TIER_FIVE_HOUR, TIER_SEVEN_DAY,
 };
@@ -42,13 +42,6 @@ pub struct FreeProfile {
     running: bool,
     problem: Option<&'static str>,
     quota: Option<SubscriptionQuota>,
-}
-
-fn hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 impl Config {
@@ -165,7 +158,7 @@ fn snapshot(
         || text("source") != "lugia-sseUsage"
         || text("instance") != profile.instance
     {
-        return Err("No reading from this profile yet");
+        return Err("No reading yet, open it once in the portable app");
     }
     let (login, key) = (text("account_email"), text("account_key"));
     let identity = format!(
@@ -173,7 +166,7 @@ fn snapshot(
         profile.instance,
         login.trim().to_lowercase()
     );
-    if hash(&identity) != profile.identity {
+    if sha256_hex(identity.as_bytes()) != profile.identity {
         return Err("Another account is signed in here");
     }
     let (five, week) = (&main["five_hour"], &main["weekly"]);
@@ -201,8 +194,15 @@ fn snapshot(
         let Some(at) = time(&item["t"]).filter(|at| *at <= now + 60) else {
             continue;
         };
+        // The newest come first, so there is mostly nothing more to look at.
+        if [found.five, found.week]
+            .iter()
+            .all(|w| w.is_some_and(|w| at <= w.at))
+        {
+            continue;
+        }
         let org = item["org"].as_str().unwrap_or("");
-        if org.is_empty() || hash(&format!("{}\0{org}", profile.instance)) != key {
+        if org.is_empty() || sha256_hex(format!("{}\0{org}", profile.instance).as_bytes()) != key {
             continue;
         }
         for (window, name) in [(&mut found.five, "fh"), (&mut found.week, "sd")] {
@@ -249,7 +249,7 @@ fn quota(found: &Snapshot, now: i64) -> Option<SubscriptionQuota> {
 fn look(config: &Config, profile: &Profile, now: i64) -> Result<Snapshot, &'static str> {
     let folder = config.folder(profile);
     let main = read(&folder.join("manager-usage.json"), 128 * 1024)
-        .ok_or("No reading from this profile yet")?;
+        .ok_or("No reading yet, open it once in the portable app")?;
     let history = read(&folder.join("plan-usage-history.json"), 4 * 1024 * 1024);
     snapshot(&main, history.as_ref(), profile, now)
 }
@@ -413,6 +413,10 @@ mod process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hash(text: &str) -> String {
+        sha256_hex(text.as_bytes())
+    }
     use serde_json::json;
     const NOW: i64 = 1_800_000_000;
 

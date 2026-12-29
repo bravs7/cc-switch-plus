@@ -10,12 +10,7 @@ configure({ asyncUtilTimeout: 10_000 });
 beforeEach(() => {
   server.use(
     http.post("http://tauri.local/plus_state", () =>
-      HttpResponse.json({
-        advice: [],
-        earlyResets: [],
-        announced: [],
-        quotas: [],
-      }),
+      HttpResponse.json({ advice: [], earlyResets: [], news: [], quotas: [] }),
     ),
     http.post("http://tauri.local/plus_free_profiles", () =>
       HttpResponse.json([]),

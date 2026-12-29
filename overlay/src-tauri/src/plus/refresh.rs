@@ -18,7 +18,8 @@ const IDLE: Duration = Duration::from_secs(60);
 const FIRST: Duration = Duration::from_secs(45);
 
 /// The account whose limits are due, the one read longest ago first, and how often it is read.
-/// After an announced reset every account is due once, so its new limits show up at once.
+/// After a reset, announced or seen on one account, every account is due once, so its new
+/// limits show up at once.
 /// Antigravity is left to the app: only the account in use can be read, and that starts its
 /// command-line tool.
 fn due<'a>(
@@ -35,11 +36,20 @@ fn due<'a>(
         .filter_map(|a| {
             let in_use = cards.current(a.service) == Some(a.id.as_str());
             let every = if in_use { IN_USE } else { OTHERS };
-            let read = plus.readings.get(a.service, &a.id).map_or(0, |r| r.at);
+            let read = plus
+                .saved
+                .readings
+                .get(a.service, &a.id)
+                .map_or(0, |r| r.at);
             let asked = plus.asked.get(&(a.service, a.id.clone())).copied();
+            // The clock may have been set back since.
+            let asked = asked.filter(|(at, _)| *at <= now);
             let (asked, pause) = asked.unwrap_or_default();
-            let reset = announced::landed(&plus.posts, a.service, now).unwrap_or(0);
-            let due = now >= (read + every).max(asked + pause) || read.max(asked) < reset;
+            let landed = announced::landed(&plus.saved.posts, a.service, now);
+            let early = plus.saved.readings.last_early_reset(a.service);
+            let reset = landed.max(early.filter(|at| *at <= now));
+            let due = now >= (read + every).max(asked + pause)
+                || reset.is_some_and(|at| read.max(asked) < at);
             due.then_some((a, every, read))
         })
         .min_by_key(|(_, _, read)| *read)
@@ -110,12 +120,18 @@ mod tests {
         };
         let mut plus = Plus::default();
         let old = NOW - OTHERS;
-        plus.readings.put(Service::Codex, "a", read(1., 9, old - 9));
-        plus.readings.put(Service::Codex, "b", read(1., 9, old - 1));
+        plus.saved
+            .readings
+            .put(Service::Codex, "a", read(1., 9, old - 9));
+        plus.saved
+            .readings
+            .put(Service::Codex, "b", read(1., 9, old - 1));
         assert_eq!(next(&plus, NOW).as_deref(), Some("a"));
         plus.asked.insert((Service::Codex, "a".into()), (NOW, 9));
         assert_eq!(next(&plus, NOW).as_deref(), Some("b"));
-        plus.readings.put(Service::Codex, "b", read(1., 9, NOW));
+        plus.saved
+            .readings
+            .put(Service::Codex, "b", read(1., 9, NOW));
         assert_eq!(next(&plus, NOW), None);
         assert_eq!(next(&plus, NOW + 9).as_deref(), Some("a"));
     }
@@ -125,14 +141,18 @@ mod tests {
         let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
         let mut plus = Plus::default();
         for id in ["a", "b"] {
-            plus.readings.put(Service::Codex, id, read(1., 9, NOW - 60));
+            plus.saved
+                .readings
+                .put(Service::Codex, id, read(1., 9, NOW - 60));
         }
         let next =
             |plus: &Plus| due(plus, &accounts, &Cards::default(), NOW).map(|(a, _)| a.id.clone());
         assert_eq!(next(&plus), None);
-        plus.posts = vec![announced::tests::post(1, NOW - 30, "all done")];
+        plus.saved.posts = vec![announced::tests::post(1, NOW - 30, "all done")];
         assert_eq!(next(&plus).as_deref(), Some("a"));
-        plus.readings.put(Service::Codex, "a", read(0., 9, NOW));
+        plus.saved
+            .readings
+            .put(Service::Codex, "a", read(0., 9, NOW));
         assert_eq!(next(&plus).as_deref(), Some("b"));
         // Asked without an answer: not again and again.
         plus.asked
@@ -141,11 +161,30 @@ mod tests {
     }
 
     #[test]
+    fn an_early_reset_on_one_account_makes_the_others_due() {
+        let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
+        let mut plus = Plus::default();
+        let readings = &mut plus.saved.readings;
+        readings.put(Service::Codex, "a", read(50., 90, NOW - 90));
+        readings.put(Service::Codex, "b", read(50., 90, NOW - 60));
+        readings.put(Service::Codex, "a", read(0., 168, NOW));
+        let next = due(&plus, &accounts, &Cards::default(), NOW).unwrap();
+        assert_eq!(next.0.id, "b");
+        plus.saved
+            .readings
+            .put(Service::Codex, "b", read(0., 168, NOW));
+        assert!(due(&plus, &accounts, &Cards::default(), NOW).is_none());
+        // The clock was set back: nothing is asked over and over.
+        assert!(due(&plus, &accounts, &Cards::default(), NOW - 30).is_none());
+    }
+
+    #[test]
     fn the_account_in_use_is_read_more_often_and_a_single_one_never() {
         let accounts = [account(Service::Codex, "a"), account(Service::Codex, "b")];
         let mut plus = Plus::default();
         for id in ["a", "b"] {
-            plus.readings
+            plus.saved
+                .readings
                 .put(Service::Codex, id, read(1., 9, NOW - IN_USE));
         }
         let cards = Cards::in_use(Service::Codex, "b");

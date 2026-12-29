@@ -1,9 +1,10 @@
 import {
   trayPanelApi as original,
   type PanelApp,
+  type PanelRow,
   type TrayPanelState,
 } from "@/tray-panel/api";
-import { clock, plusApi, type Advice, type PlusState } from "./api";
+import { plusApi, when, type Advice, type PlusState } from "./api";
 
 export * from "@/tray-panel/api";
 
@@ -18,41 +19,42 @@ const cardsOf = (app: PanelApp, { cards }: Advice) =>
     ),
   );
 
+/** The badge beside the name of an app has room for about this much. */
+const short = (name: string) =>
+  name.length > 20 ? `${name.slice(0, 19)}…` : name;
+
 /**
- * Marks the card to go on with, names it at the top and adds a reset that is on its way.
- * Quiet while nothing is to be done.
+ * Marks the card to use next, and says in the badge of the original what to do or what is on
+ * its way. Quiet otherwise, and while the original needs its badge itself.
  */
 export function withPlus(
   state: TrayPanelState,
-  plus: Pick<PlusState, "advice" | "announced">,
+  plus: Pick<PlusState, "advice" | "news">,
 ): TrayPanelState {
-  const lines: string[] = [];
   const apps = state.apps.map((app) => {
     const advice = plus.advice.find((item) => item.service === app.app);
-    if (!advice || advice.kind === "keep") return app;
-    const cards = cardsOf(app, advice);
-    const name = cards[0]?.provider?.name ?? advice.login;
-    if (advice.kind === "wait") {
-      const back = clock(advice.backAt ?? 0);
-      lines.push(`${app.name} is used up. Back first: ${name}, ${back}`);
-      return app;
+    const next = plus.news.find((item) => item.service === app.app)?.next;
+    let { rows } = app;
+    let note: string | null = null;
+    if (advice?.kind === "use") {
+      const cards = cardsOf(app, advice);
+      note = `Use ${short(cards[0]?.provider?.name ?? advice.login)}`;
+      rows = rows.map((row) => (cards.includes(row) ? marked(row) : row));
+    } else if (advice?.kind === "wait") {
+      note = `Back ${when(advice.backAt ?? 0)}`;
+    } else if (next?.at && !next.overdue) {
+      note = `Reset by ${when(next.at)}`;
     }
-    lines.push(`Use now: ${app.name} ${name}`);
-    const rows = app.rows.map((row) =>
-      row.provider && cards.includes(row)
-        ? { ...row, provider: { ...row.provider, hint: "Use now" } }
-        : row,
-    );
-    return { ...app, rows };
+    return { ...app, rows, attention: app.attention ?? note };
   });
-  for (const reset of plus.announced) {
-    const app = apps.find((item) => item.app === reset.service);
-    if (app && reset.kind === "expected") {
-      lines.push(`${app.name} reset by ${clock(reset.at ?? 0)}`);
-    }
-  }
-  const feedback = [state.feedback, ...lines].filter(Boolean).join(" · ");
-  return { ...state, apps, feedback: feedback || null };
+  return { ...state, apps };
+}
+
+/** What the row says about its account stays, the panel is also searched by it. */
+function marked(row: PanelRow): PanelRow {
+  if (!row.provider) return row;
+  const hint = ["Use now", row.provider.hint].filter(Boolean).join(" · ");
+  return { ...row, provider: { ...row.provider, hint } };
 }
 
 export const trayPanelApi: typeof original = {

@@ -15,6 +15,8 @@ interface ExtraRowProps {
   quota: SubscriptionQuota | null | undefined;
   /** Shown in place of the limits when there are none */
   empty: string;
+  /** Limits are only read by hand, and that has not happened yet */
+  idle?: boolean;
   loading: boolean;
   onRefresh: () => void;
   action?: ReactNode;
@@ -27,6 +29,7 @@ export function ExtraRow({
   details,
   quota,
   empty,
+  idle = false,
   loading,
   onRefresh,
   action,
@@ -66,7 +69,8 @@ export function ExtraRow({
       <div className="auth-account-quota flex shrink-0 items-center gap-3">
         <AccountQuotaColumn
           login={login}
-          state={state ?? { kind: "note", text: empty }}
+          state={state ?? (idle ? null : { kind: "note", text: empty })}
+          idle={idle}
           queriedAt={quota?.queriedAt ?? null}
           loading={loading}
           onRefresh={onRefresh}

@@ -1,15 +1,19 @@
 //! "Use now": which account of one service to work with next.
 //!
 //! 1. Stay with the account in use while it has enough left for a task.
-//! 2. Then take the one whose week ends first, because what is left there would be lost.
-//!    A week that has not started yet does not run out, so it goes last.
+//! 2. Then take the one that loses the most by waiting: what is left of its week, spread over
+//!    the time until the week ends. A week that has not started yet has all its time left.
 //! 3. When none has enough for a task, take the one with the most left.
 //! 4. When all are used up, name the one that is back first.
 //!
-//! Compared in a simulation with rankings by pace, latest start and most left: this order loses
-//! as little of the weekly limits and asks for about half as many switches.
+//! Compared in a simulation with 2 to 7 accounts, with and without frequent resets. Taking the
+//! week that ends first left up to 2 points more of the work undone with 7 accounts, for as
+//! many switches. Leaving an account early for one whose week is about to end gained nothing
+//! that was worth the switches.
 
 use serde::{Deserialize, Serialize};
+
+use super::DAY;
 
 /// Enough for a task, in percent of a short window.
 const TASK: f64 = 15.;
@@ -70,10 +74,13 @@ impl Candidate {
         Some(from_long.min(short.unwrap_or(100.)).min(100.))
     }
 
-    fn week_ends(&self, now: i64) -> i64 {
-        self.long
-            .and_then(|w| w.at(now).resets_at)
-            .unwrap_or(i64::MAX)
+    /// How fast the long window is lost while the account is not used, in percent per second.
+    fn loss(&self, now: i64) -> f64 {
+        self.long.map_or(0., |window| {
+            let window = window.at(now);
+            let time = window.resets_at.map_or(7 * DAY, |end| end - now);
+            window.left / time as f64
+        })
     }
 
     /// When a used up account can work again.
@@ -120,8 +127,8 @@ pub fn best<'a>(
             .iter()
             .filter(|(_, left)| *left >= TASK.min(most))
             .min_by(|(a, x), (b, y)| {
-                a.week_ends(now)
-                    .cmp(&b.week_ends(now))
+                b.loss(now)
+                    .total_cmp(&a.loss(now))
                     .then(y.total_cmp(x))
                     .then_with(|| a.id.cmp(&b.id))
             })
@@ -184,14 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn the_week_that_ends_first_goes_first_and_an_unstarted_one_last() {
+    fn the_week_that_loses_the_most_by_waiting_goes_first() {
         let all = [
+            account("little-left", (100., 0), (10., 48)),
             account("unstarted", (100., 0), (100., 0)),
             account("later", (95., 1), (95., 144)),
             account("soon", (40., 3), (60., 31)),
         ];
         assert_eq!(pick(&all, None, None), Some(("soon", Action::Use)));
-        assert_eq!(pick(&all[..2], None, None), Some(("later", Action::Use)));
+        assert_eq!(pick(&all[..3], None, None), Some(("later", Action::Use)));
+        // Its remainder is lost more slowly than a week that could already be running.
+        let rest = pick(&all[..2], None, None);
+        assert_eq!(rest, Some(("unstarted", Action::Use)));
     }
 
     #[test]

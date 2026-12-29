@@ -8,6 +8,9 @@ use tauri::{AppHandle, Manager};
 use super::readings::Service;
 use crate::app_config::AppType;
 use crate::commands::{AgyAccountState, ClaudeAccountState, CodexOAuthState};
+use crate::mode::current::{provider_for, Purpose};
+use crate::services::agy_account;
+use crate::services::claude_account::snapshot::{default_owner, store::Slot};
 use crate::services::subscription::SubscriptionQuota;
 use crate::store::AppState;
 
@@ -103,9 +106,8 @@ impl Cards {
             let Ok(rows) = state.db.get_provider_rows(&kind) else {
                 continue;
             };
-            let current = crate::settings::get_effective_current_provider(&state.db, &kind)
-                .ok()
-                .flatten();
+            let in_use = provider_for(&state.db, &kind, Purpose::InUse);
+            let in_use = in_use.ok().flatten();
             for (id, provider) in &rows.readable {
                 let account = provider
                     .meta
@@ -118,10 +120,30 @@ impl Cards {
                     app: kind.as_str().to_string(),
                     id: id.clone(),
                 };
-                cards.add(service, account, card, current.as_ref() == Some(id));
+                cards.add(service, account, card, in_use.as_ref() == Some(id));
+            }
+            let official = in_use.is_some_and(|id| {
+                let card = rows.readable.get(&id);
+                card.is_some_and(|provider| provider.has_official_category())
+            });
+            if official {
+                cards.signed_in(service);
             }
         }
         cards
+    }
+
+    /// The official card uses the account that is signed in, whether it is bound to it or not.
+    fn signed_in(&mut self, service: Service) {
+        let account = match service {
+            Service::Codex => None,
+            Service::Claude if self.current.contains_key(&service) => None,
+            Service::Claude => default_owner(&Slot::default_slot()),
+            Service::Agy => agy_account::last_known_status().and_then(|s| s.current_account_id),
+        };
+        if let Some(account) = account {
+            self.current.insert(service, account);
+        }
     }
 
     fn add(&mut self, service: Service, account: String, card: Card, in_use: bool) {

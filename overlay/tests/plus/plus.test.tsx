@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactElement } from "react";
+import { useEffect, type ComponentProps, type ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PanelRow, TrayPanelState } from "@/tray-panel/api";
 import { trayPanelApi } from "@/tray-panel/api";
@@ -10,12 +10,8 @@ import {
   ManagedAccountsGroup,
   type GroupAccountRow,
 } from "@/components/settings/auth/ManagedAccountsGroup";
-import type {
-  Advice,
-  AnnouncedReset,
-  FreeProfile,
-  PlusState,
-} from "@/plus/api";
+import { ProviderCard } from "@/components/providers/ProviderCard";
+import type { Advice, FreeProfile, News, Notice, PlusState } from "@/plus/api";
 
 const calls = vi.hoisted(() => new Map<string, (args: any) => unknown>());
 vi.mock("@tauri-apps/api/core", async (original) => ({
@@ -39,17 +35,26 @@ const advice = (more: Partial<Advice> = {}): Advice => ({
 const plus = (more: Partial<PlusState> = {}): PlusState => ({
   advice: [advice()],
   earlyResets: [],
-  announced: [],
+  news: [],
   quotas: [],
   ...more,
 });
-const reset = (more: Partial<AnnouncedReset> = {}): AnnouncedReset => ({
-  service: "codex",
-  kind: "expected",
-  at: 1_800_000_000,
+const SOON = Math.floor(Date.now() / 1000) + 86_400;
+const notice = (more: Partial<Notice> = {}): Notice => ({
+  at: SOON,
   url: "https://x.com/i/status/1",
   text: "Lands by 4pm PST.",
   source: "tokenusage.dev",
+  ...more,
+});
+const next = { ...notice(), overdue: false };
+const news = (more: Partial<News> = {}): News => ({
+  service: "codex",
+  checked: true,
+  more: null,
+  next: null,
+  last: null,
+  saved: null,
   ...more,
 });
 const account = (
@@ -110,7 +115,7 @@ describe("account groups", () => {
   it("marks one account and explains why", async () => {
     show(<Group slug="chatgpt" rows={[account("a"), account("b")]} />);
     const badge = await screen.findByText("Use now");
-    expect(badge.title).toContain("60% of the week left");
+    expect(badge.title).toMatch(/ 60% left until [A-Z][a-z]{2} \d+, /);
     expect(badge.closest(".auth-account-row")).toHaveTextContent(
       "b@example.test",
     );
@@ -149,14 +154,47 @@ describe("account groups", () => {
     expect(await screen.findByText(/Reset early/)).toBeInTheDocument();
   });
 
+  it("does not build the limits anew when the advice moves", async () => {
+    let built = 0;
+    const Limits = () => {
+      useEffect(() => void built++, []);
+      return <span>limits</span>;
+    };
+    const rows = ["a", "b"].map((id) => account(id, { quota: <Limits /> }));
+    show(<Group slug="chatgpt" rows={rows} />);
+    await screen.findByText("Use now");
+    calls.set("plus_state", () => plus({ advice: [] }));
+    await client.refetchQueries({ queryKey: ["plus", "state"] });
+    await waitFor(() => expect(screen.queryByText("Use now")).toBeNull());
+    expect(built).toBe(2);
+  });
+
+  it("leaves the account in use to the label of Antigravity", async () => {
+    const mine = { service: "agy" as const, accountId: "a" };
+    const other = { ...mine, accountId: "b" };
+    calls.set("auth_get_status", () => ({ accounts: [] }));
+    calls.set("plus_state", () => plus({ advice: [advice(mine)] }));
+    const rows = [account("a", { isDefault: true }), account("b")];
+    show(<Group slug="agy" rows={rows} />);
+    await waitFor(() =>
+      expect(client.getQueryData(["plus", "state"])).toBeDefined(),
+    );
+    expect(screen.queryByText("Use now")).toBeNull();
+    calls.set("plus_state", () => plus({ advice: [advice(other)] }));
+    await client.refetchQueries({ queryKey: ["plus", "state"] });
+    expect(await screen.findByText("Use now")).toBeInTheDocument();
+  });
+
   it("shows an announced reset with its post and source", async () => {
     const opened: string[] = [];
     calls.set("open_external", ({ url }) => opened.push(url));
-    calls.set("plus_state", () => plus({ announced: [reset()] }));
+    calls.set("plus_state", () => plus({ news: [news({ next })] }));
     show(<Group slug="chatgpt" rows={[account("a")]} />);
     const line = await screen.findByText(/^Next reset by /);
     expect(line.title).toBe("Lands by 4pm PST.");
-    await userEvent.click(screen.getByRole("button", { name: "Post" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: /^Post: Next reset by / }),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: "tokenusage.dev" }),
     );
@@ -166,30 +204,56 @@ describe("account groups", () => {
     ]);
   });
 
-  it.each([
-    ["due", /^Last reset was due .+, not seen on your accounts yet$/],
-    ["announced", /^Last reset around /],
-    ["arrived", /^Last reset .+, seen on your accounts$/],
-    ["saved", /^Saved reset announced, use it by /],
-  ] as const)("says that a reset is %s", async (kind, text) => {
-    calls.set("plus_state", () => plus({ announced: [reset({ kind })] }));
+  it.each<[string, Partial<News>, RegExp]>([
+    ["overdue", { next: { ...next, overdue: true } }, /^Next reset was due /],
+    [
+      "without a time",
+      { next: { ...next, at: null } },
+      /^Next reset announced without a time$/,
+    ],
+    ["not announced", {}, /^Next reset not announced yet$/],
+    ["not known", { checked: false }, /^Next reset not known right now$/],
+    [
+      "seen",
+      { last: { ...notice(), state: "arrived" } },
+      /^Last reset .+, seen on your accounts$/,
+    ],
+    ["over", { last: { ...notice(), state: "around" } }, /^Last reset around /],
+    [
+      "expired",
+      { last: { ...notice(), state: "expired" } },
+      /^Last reset .+, a saved one that has expired$/,
+    ],
+    ["saved", { saved: notice() }, /^Saved reset announced, use it by /],
+    [
+      "saved without an end",
+      { saved: notice({ at: null }) },
+      /^Saved reset announced$/,
+    ],
+  ])("says that a reset is %s", async (_, more, text) => {
+    calls.set("plus_state", () => plus({ news: [news(more)] }));
     show(<Group slug="chatgpt" rows={[account("a")]} />);
     expect(await screen.findByText(text)).toBeInTheDocument();
-    expect(screen.getByText("Next reset not announced yet")).toBeVisible();
+    expect(screen.getAllByText(/^Next reset/)).toHaveLength(1);
   });
 
-  it("shows the next reset and the last one together", async () => {
+  it("names more usage first, with the date of its end", async () => {
+    const more = { ...notice({ at: SOON + 20 * 86_400 }), amount: "Up to 2x" };
     calls.set("plus_state", () =>
-      plus({ announced: [reset(), reset({ kind: "arrived" })] }),
+      plus({ news: [news({ service: "claude", more })] }),
     );
-    show(<Group slug="chatgpt" rows={[account("a")]} />);
-    expect(await screen.findByText(/^Next reset by /)).toBeInTheDocument();
-    expect(screen.getByText(/^Last reset /)).toBeInTheDocument();
-    expect(screen.queryByText("Next reset not announced yet")).toBeNull();
+    show(<Group slug="claude-official" rows={[account("a")]} />);
+    const line = await screen.findByText(
+      /^Up to 2x usage until [A-Z][a-z]{2} \d+, /,
+    );
+    const below = screen.getByText("Next reset not announced yet");
+    expect(line.compareDocumentPosition(below)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
   });
 
   it("shows no reset for a service without accounts", async () => {
-    calls.set("plus_state", () => plus({ announced: [reset()] }));
+    calls.set("plus_state", () => plus({ news: [news({ next })] }));
     show(<Group slug="chatgpt" rows={[]} />);
     await waitFor(() => expect(client.isFetching()).toBe(0));
     expect(screen.queryByText(/^Next reset/)).toBeNull();
@@ -237,6 +301,40 @@ describe("account groups", () => {
   });
 });
 
+describe("provider cards", () => {
+  type Props = ComponentProps<typeof ProviderCard>;
+  const card = (more: Partial<Props> = {}) => {
+    const props = {
+      provider: { id: "card-b", name: "Card B", settingsConfig: {} },
+      appId: "codex",
+      isCurrent: false,
+      presentation: { buttons: [], chips: [] },
+      ...more,
+    } as unknown as Props;
+    show(<ProviderCard {...props} />);
+  };
+
+  it.each<[string, Partial<Advice>, Partial<Props>, boolean]>([
+    ["marks the card to use next", {}, {}, true],
+    ["is quiet on the card in use", {}, { isCurrent: true }, false],
+    ["is quiet while nothing is to be done", { kind: "keep" }, {}, false],
+    ["is quiet on other cards", { cards: [] }, {}, false],
+  ])("%s", async (_, more, props, marked) => {
+    calls.set("plus_state", () => plus({ advice: [advice(more)] }));
+    card(props);
+    await waitFor(() =>
+      expect(client.getQueryData(["plus", "state"])).toBeDefined(),
+    );
+    if (marked) expect(await screen.findByText("Use now")).toBeVisible();
+    else expect(screen.queryByText("Use now")).toBeNull();
+  });
+
+  it("asks for nothing on the pages of other apps", () => {
+    card({ appId: "gemini" as Props["appId"] });
+    expect(invoke).not.toHaveBeenCalledWith("plus_state");
+  });
+});
+
 describe("free profiles", () => {
   const profile = (more: Partial<FreeProfile>): FreeProfile => ({
     number: 11,
@@ -256,11 +354,11 @@ describe("free profiles", () => {
     calls.set("plus_open_free_profile", ({ number }) => opened.push(number));
     show(<Group slug="claude-official" rows={[account("pro")]} />);
     await userEvent.click(
-      (await screen.findAllByRole("button", { name: "Open" }))[0],
+      (await screen.findAllByRole("button", { name: /^Open / }))[0],
     );
     expect(opened).toEqual([11]);
     expect(screen.getByText(/Another account/)).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Open" })[1]).toBeDisabled();
+    expect(screen.getAllByRole("button", { name: /^Open / })[1]).toBeDisabled();
   });
 });
 
@@ -273,7 +371,7 @@ describe("tray panel", () => {
     checked,
     provider: {
       name: id,
-      hint: null,
+      hint: `${id}@example.test`,
       icon: null,
       iconColor: null,
       quota: null,
@@ -282,59 +380,72 @@ describe("tray panel", () => {
   const state = (used: string) =>
     ({
       problems: [],
-      feedback: null,
+      feedback: "Restart Codex",
       apps: [
         {
           app: "codex",
           name: "Codex",
+          attention: null,
           rows: ["card-a", "card-b"].map((id) => row(id, id === used)),
         },
       ],
     }) as unknown as TrayPanelState;
+  const open = async (used: string, more?: Partial<PlusState>) => {
+    calls.set("plus_state", () => plus(more));
+    calls.set("tray_panel_state", () => state(used));
+    const shown = await trayPanelApi.state();
+    // That line belongs to the original, it is cleared once it was seen.
+    expect(shown.feedback).toBe("Restart Codex");
+    return {
+      badge: shown.apps[0].attention,
+      hints: shown.apps[0].rows.map((r) => r.provider?.hint),
+    };
+  };
+  const keep = [advice({ kind: "keep" })];
 
   it("names the account to change to and marks its row", async () => {
-    calls.set("tray_panel_state", () => state("card-a"));
-    const shown = await trayPanelApi.state();
-    expect(shown.feedback).toBe("Use now: Codex card-b");
-    expect(shown.apps[0].rows.map((r) => r.provider?.hint)).toEqual([
-      null,
-      "Use now",
-    ]);
+    expect(await open("card-a")).toEqual({
+      badge: "Use card-b",
+      hints: ["card-a@example.test", "Use now · card-b@example.test"],
+    });
   });
 
-  it("says nothing at the top while the right one is in use", async () => {
-    calls.set("plus_state", () => plus({ advice: [advice({ kind: "keep" })] }));
-    calls.set("tray_panel_state", () => state("card-b"));
-    expect((await trayPanelApi.state()).feedback).toBeNull();
+  it("says nothing while the right one is in use", async () => {
+    const { badge, hints } = await open("card-b", { advice: keep });
+    expect(badge).toBeNull();
+    expect(hints[1]).toBe("card-b@example.test");
   });
 
-  it("names the account that is back first when all are used up", async () => {
-    calls.set("plus_state", () =>
-      plus({ advice: [advice({ kind: "wait", backAt: 1_800_000_000 })] }),
-    );
-    calls.set("tray_panel_state", () => state("card-a"));
-    const shown = await trayPanelApi.state();
-    expect(shown.feedback).toMatch(/^Codex is used up. Back first: card-b, /);
-    expect(shown.apps[0].rows[1].provider?.hint).toBeNull();
+  it("says when the first account is back when all are used up", async () => {
+    const { badge } = await open("card-a", {
+      advice: [advice({ kind: "wait", backAt: SOON })],
+    });
+    expect(badge).toMatch(/^Back [A-Z][a-z]{2} /);
   });
 
   it("adds a reset that is on its way, and only that", async () => {
-    const keep = [advice({ kind: "keep" })];
-    calls.set("tray_panel_state", () => state("card-b"));
-    calls.set("plus_state", () =>
-      plus({ advice: keep, announced: [reset(), reset({ service: "agy" })] }),
-    );
-    const { feedback } = await trayPanelApi.state();
-    expect(feedback).toMatch(/^Codex reset by [^·]+$/);
-    calls.set("plus_state", () =>
-      plus({ advice: keep, announced: [reset({ kind: "arrived" })] }),
-    );
-    expect((await trayPanelApi.state()).feedback).toBeNull();
+    const coming = { advice: keep, news: [news({ next })] };
+    expect((await open("card-b", coming)).badge).toMatch(/^Reset by /);
+    const late = news({ next: { ...next, overdue: true } });
+    const over = news({ last: { ...notice(), state: "arrived" } });
+    for (const quiet of [late, over, news({ service: "agy", next })]) {
+      const more = { advice: keep, news: [quiet] };
+      expect((await open("card-b", more)).badge).toBeNull();
+    }
   });
 
   it("still opens when the additions fail", async () => {
     calls.delete("plus_state");
     calls.set("tray_panel_state", () => state("card-a"));
-    expect((await trayPanelApi.state()).feedback).toBeNull();
+    expect((await trayPanelApi.state()).apps[0].attention).toBeNull();
+  });
+
+  it("leaves the badge to the original while it needs it", async () => {
+    const shown = state("card-a");
+    shown.apps[0].attention = "needs attention";
+    calls.set("tray_panel_state", () => shown);
+    expect((await trayPanelApi.state()).apps[0].attention).toBe(
+      "needs attention",
+    );
   });
 });

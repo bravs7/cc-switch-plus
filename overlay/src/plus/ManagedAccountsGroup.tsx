@@ -8,14 +8,14 @@ import { agyAuthStatusQuery } from "@/lib/query/subscription";
 import { useContext, type ComponentProps } from "react";
 import {
   adviceChip,
-  earlyResetLabel,
   usePlusState,
+  when,
   type PlusState,
   type Service,
 } from "./api";
 import { CurrentAgy } from "./CurrentAgy";
 import { FreeProfiles } from "./FreeProfiles";
-import { ResetLines } from "./ResetLine";
+import { ServiceNews } from "./ServiceNews";
 
 export * from "@/components/settings/auth/ManagedAccountsGroup";
 
@@ -27,7 +27,7 @@ const SERVICES: Partial<Record<string, Service>> = {
   agy: "agy",
 };
 
-/** The account rows of the original, with the advice and early resets. */
+/** The account rows of the original, with the advice and unannounced early resets. */
 function mark(
   rows: GroupAccountRow[],
   service: Service,
@@ -35,39 +35,41 @@ function mark(
 ) {
   const advice = state?.advice.find((item) => item.service === service);
   return rows.map((row) => {
+    // Antigravity's own label already names the account in use.
+    const named = service === "agy" && row.isDefault && advice?.kind !== "wait";
     const mine = (item: { service: Service; accountId: string }) =>
       item.service === service && item.accountId === row.id;
     const reset = state?.earlyResets.find(mine);
     return {
       ...row,
       details: reset
-        ? [...row.details, earlyResetLabel(reset.at)]
+        ? [...row.details, `Reset early ${when(reset.at)}`]
         : row.details,
-      quota:
-        advice?.accountId === row.id ? (
-          <>
+      // The same shape with and without a badge, so the limits are not built anew.
+      quota: (
+        <>
+          {advice?.accountId === row.id && !named && (
             <CardChipBadge chip={adviceChip(advice)} />
-            {row.quota}
-          </>
-        ) : (
-          row.quota
-        ),
+          )}
+          {row.quota}
+        </>
+      ),
     };
   });
 }
 
 function Extended({ service, ...props }: Props & { service: Service }) {
   const state = usePlusState();
-  const resets = state?.announced.filter((item) => item.service === service);
+  const news = state?.news.find((item) => item.service === service);
   return (
     <Original
       {...props}
       accounts={mark(props.accounts, service, state)}
       subtitle={
-        resets?.length && props.accounts.length > 0 ? (
+        news && props.accounts.length > 0 ? (
           <>
             {props.subtitle}
-            <ResetLines resets={resets} />
+            <ServiceNews news={news} />
           </>
         ) : (
           props.subtitle
